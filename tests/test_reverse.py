@@ -605,6 +605,17 @@ class McpEndToEndTests(unittest.TestCase):
         _value, error = self.call("shell", command="sleep 5", timeout=1)
         self.assertIn("time", error)
 
+    def test_long_calls_and_quiet_spells_keep_the_connection(self):
+        # The proxy connects with a 5 s timeout; it must not stay on the
+        # socket, or a slow command reads as a dropped client.
+        done, error = self.call("shell", command="sleep 7; echo slow")
+        self.assertIsNone(error)
+        self.assertEqual(done["output"].strip(), "slow")
+        time.sleep(6)
+        info, error = self.call("workspace_info")
+        self.assertIsNone(error)
+        self.assertEqual(info["root"], self.root)
+
     def test_bridge_refuses_a_wrong_token(self):
         import socket
         sock = socket.create_connection(("127.0.0.1", self.port))

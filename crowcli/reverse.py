@@ -190,6 +190,11 @@ class Proxy(object):
                 stream.flush()
                 if json.loads(stream.readline()).get("crow_bridge") != "ok":
                     raise ValueError("bridge refused the proxy token")
+                # The 5 s limit is for connecting only: a tool call (a
+                # long shell command) or a quiet spell may take longer,
+                # and a read timeout would count as a dropped client.
+                conn.settimeout(None)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             except (socket.error, OSError, ValueError):
                 if conn is not None:
                     conn.close()
