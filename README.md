@@ -20,6 +20,45 @@ crow doctor
 업그레이드는 `brew update && brew upgrade crow-cli`입니다. 이미 attach된
 세션은 이전 코드로 돌고 있으니 detach(`Ctrl-B` → `d`) 후 다시 attach하세요.
 
+### 설치가 안 될 때
+
+**"Xcode" / "Command Line Tools"를 설치하라고 나올 때**
+
+- 0.6.1부터 Apple Silicon(macOS 14 이상)과 Intel(macOS 15 이상)에는 미리
+  빌드한 패키지(bottle)가 깔리고, 파이썬도 Homebrew 것(`python@3.13`)을
+  씁니다. 그래서 Command Line Tools가 없어도 됩니다.
+- 그 밖의 맥(예: macOS 13 이하, macOS 14 Intel)이나 `--build-from-source`,
+  `--HEAD`로 설치하면 PTY 데몬(C)을 그 자리에서 컴파일하므로 Command Line
+  Tools가 있어야 합니다.
+
+  ```sh
+  xcode-select --install
+  ```
+
+- "Command Line Tools are too outdated"는 macOS 업데이트 뒤에 자주 나옵니다.
+  소프트웨어 업데이트에서 Command Line Tools를 갱신하거나, 다시 설치하세요.
+
+  ```sh
+  sudo rm -rf /Library/Developer/CommandLineTools
+  xcode-select --install
+  ```
+
+**`brew upgrade`를 해도 예전 버전 그대로일 때**
+
+tap이 갱신되지 않은 것입니다. `brew update`를 먼저 하세요. 그래도 그대로면
+tap을 다시 받습니다.
+
+```sh
+brew untap startedourmission/tap
+brew install startedourmission/tap/crow-cli
+```
+
+**리버스 에이전트의 서버**
+
+서버에는 brew 패키지가 아니라 crow가 런타임을 복사하고 `cc`로 데몬을
+빌드합니다. 그래서 서버에는 `python3`와 `cc`가 있어야 합니다(macOS 서버는
+`xcode-select --install`, Linux는 `build-essential`이나 `gcc` 패키지).
+
 소스에서 직접 쓰려면 `python3`(표준 라이브러리만 사용)와 `cc`가 있는
 macOS 또는 Linux면 됩니다. tmux도, root도 필요 없습니다.
 
