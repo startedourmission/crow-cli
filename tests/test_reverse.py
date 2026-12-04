@@ -488,6 +488,105 @@ class RemoteForwardTests(unittest.TestCase):
             gone.terminate.assert_called_once()
             self.assertNotIn(("pane", "p2"), forwards)
             self.assertEqual(len(procs), 4)
+            self.assertEqual(cli.reverse_tunnel_state(session, forwards),
+                             "up")
+
+    def test_other_reverse_sessions_keep_their_tool_tunnel(self):
+        # Viewing a local session (or another one) must not leave a
+        # reverse agent without its crow_client tools.
+        from unittest import mock
+        from crowcli import cli
+        home = tempfile.mkdtemp(prefix="cch-", dir="/tmp")
+        meta = {"client_root": "/ws", "provider": "agy",
+                "remote_host": "u@h", "bridge_remote_port": 50001,
+                "remote_socket": "/tmp/crow-cli-sessions-501/q1.sock"}
+        reverse = {"name": "rev", "kind": "reverse-agent", "windows": [
+            {"id": "w1", "name": "agy", "meta": dict(meta),
+             "panes": [{"id": "q1", "name": "q1", "cwd": "/",
+                        "command": None, "meta": dict(meta)}],
+             "active_pane": 0, "layout": {"leaf": "q1"}}]}
+        local = {"name": "main", "kind": "local", "windows": [
+            {"id": "w2", "name": "w", "meta": {},
+             "panes": [{"id": "l1", "name": "l1", "cwd": "/",
+                        "command": None, "meta": {}}],
+             "active_pane": 0, "layout": {"leaf": "l1"}}]}
+
+        class Reg(object):
+            data = {"sessions": [reverse, local]}
+        procs = []
+
+        def popen(args, **_kwargs):
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            proc.args = args
+            procs.append(proc)
+            return proc
+        forwards = {}
+        with mock.patch.dict(os.environ, {"CROWCLI_HOME": home}), \
+                mock.patch.object(cli, "ensure_bridge",
+                                  return_value={"port": 40001,
+                                                "token": "t"}), \
+                mock.patch.object(cli.subprocess, "Popen", popen):
+            self.assertIsNone(cli.reverse_tunnel_state(reverse, forwards))
+            cli.ensure_reverse_forwards(Reg(), local, forwards)
+            self.assertEqual([k[0] for k in forwards], ["bridge"])
+            self.assertIn("127.0.0.1:50001:127.0.0.1:40001", procs[0].args)
+            self.assertEqual(cli.reverse_tunnel_state(reverse, forwards),
+                             "up")
+            # it drops while out of view: shown, then reopened
+            procs[0].poll.return_value = 1
+            self.assertEqual(cli.reverse_tunnel_state(reverse, forwards),
+                             "down")
+            cli.ensure_reverse_forwards(Reg(), local, forwards)
+            self.assertEqual(len(procs), 2)
+            self.assertEqual(cli.reverse_tunnel_state(reverse, forwards),
+                             "up")
+
+
+class BridgeWatchTests(unittest.TestCase):
+    def test_dead_tool_tunnels_reopen_and_stale_ports_are_cleared(self):
+        from unittest import mock
+        from crowcli import cli
+        meta = {"client_root": "/ws", "provider": "agy",
+                "remote_host": "u@h", "bridge_remote_port": 50002}
+        session = {"name": "rev", "kind": "reverse-agent", "windows": [
+            {"id": "w1", "name": "agy", "meta": dict(meta),
+             "panes": [{"id": "q1", "name": "q1", "cwd": "/",
+                        "command": None, "meta": dict(meta)}],
+             "active_pane": 0, "layout": {"leaf": "q1"}}]}
+        reg = mock.Mock()
+        reg.data = {"sessions": [session]}
+        procs = []
+
+        def popen(args, **_kwargs):
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            procs.append(proc)
+            return proc
+        forwards = {}
+        with mock.patch.object(cli.registry_mod, "load_registry",
+                               return_value=reg), \
+                mock.patch.object(cli, "ensure_bridge",
+                                  return_value={"port": 40002,
+                                                "token": "tok"}), \
+                mock.patch.object(cli, "clear_stale_remote_port") as clear, \
+                mock.patch.object(cli.subprocess, "Popen", popen):
+            cli.keep_bridge_tunnels(forwards)
+            self.assertEqual(len(procs), 1)
+            cli.keep_bridge_tunnels(forwards)  # alive: left alone
+            self.assertEqual(len(procs), 1)
+            # died at once (port still held after a sleep): clear, retry
+            procs[0].poll.return_value = 255
+            cli.keep_bridge_tunnels(forwards)
+            self.assertEqual(clear.call_args[0][1:], (50002, "tok"))
+            self.assertEqual(len(procs), 2)
+            # died after running a while (network drop): just reopen
+            procs[1].poll.return_value = 255
+            procs[1].crow_started = 0
+            clear.reset_mock()
+            cli.keep_bridge_tunnels(forwards)
+            clear.assert_not_called()
+            self.assertEqual(len(procs), 3)
 
 
 class McpEndToEndTests(unittest.TestCase):
