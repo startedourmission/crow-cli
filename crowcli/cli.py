@@ -2,6 +2,7 @@
 from Crow's reverse agent + its removed persistent-session runtime."""
 import argparse
 import getpass
+import glob
 import hashlib
 import json
 import os
@@ -465,31 +466,54 @@ def run_attach(name):
     unreachable = set()  # sessions whose tunnels just failed to open
     remote_drops = 0
     notice = {"text": None}  # last failure, shown in the sidebar
+    fallbacks = [0]  # in a row; a fresh local session failing too = give up
+    first = [True]
+
+    def fall_back(broken, why):
+        """A session that can't be opened is left alone (for a later
+        retry or deletion) and crow opens the most recent one that works,
+        or a fresh local session when none does."""
+        for proc in forwards.values():
+            proc.terminate()
+        forwards.clear()
+        fallbacks[0] += 1
+        if fallbacks[0] > 3:
+            Client.leave_terminal()
+            raise SystemExit("crow-cli: 세션을 열 수 없습니다: %s" % why)
+        if broken:
+            unreachable.add(broken)
+            notice["text"] = "%s 열기 실패: %s" % (broken, why)
+        return other_session(unreachable) or with_registry(
+            lambda reg: new_local_session(reg, os.getcwd()))
+
     try:
         while True:
             reg = registry_mod.load_registry()
             session = reg.find(name) if name else reg.find()
             if session is None:
-                eprint("crow-cli: no sessions. Create one: crow new")
-                return 1
+                if name and first[0]:  # `crow attach -t typo`
+                    eprint("crow-cli: no session named %s" % name)
+                    return 1
+                name = fall_back(name, "세션이 없습니다")
+                continue
+            first[0] = False
             name = session["name"]
             window = registry_mod.Registry.active_window(session)
             if window is None:
-                eprint("crow-cli: session %s has no windows" % name)
-                return 1
-            spawn_window(window)
+                name = fall_back(name, "윈도우가 없습니다")
+                continue
             try:
+                spawn_window(window)
                 ensure_reverse_forwards(reg, session, forwards)
-            except SystemExit:
+            except SystemExit as error:
                 # This session's server can't be reached right now. Don't
                 # quit crow over it: keep the session for a later retry and
                 # open one that works (a fresh local one if none does).
-                for proc in forwards.values():
-                    proc.terminate()
-                forwards.clear()
-                unreachable.add(name)
-                name = other_session(unreachable) or with_registry(
-                    lambda reg: new_local_session(reg, os.getcwd()))
+                name = fall_back(name, error.code or "연결 실패")
+                continue
+            except (OSError, subprocess.SubprocessError, ValueError,
+                    KeyError) as error:
+                name = fall_back(name, error)
                 continue
             unreachable.clear()
 
@@ -606,8 +630,19 @@ def run_attach(name):
                             key_actions={"list": key_entries,
                                          "copy": copy_public_key,
                                          "delete": delete_key})
-            result = client.attach(name, window, others=[
-                w for w in session["windows"] if w["id"] != window["id"]])
+            try:
+                result = client.attach(name, window, others=[
+                    w for w in session["windows"]
+                    if w["id"] != window["id"]])
+            except (OSError, ValueError, KeyError, IndexError,
+                    TypeError) as error:
+                # a broken session (bad layout, dead socket…) must not
+                # take crow down with it
+                Client.leave_terminal()
+                outtrace_note("attach failed: %r" % (error,))
+                name = fall_back(name, error)
+                continue
+            fallbacks[0] = 0
 
             def save_active_pane(reg, pane_id=client.last_active_pane_id):
                 found = reg.find(name)
@@ -1558,9 +1593,12 @@ def cmd_host_edit(args):
 def key_fingerprint(path):
     """(display dict) from ssh-keygen -lf; works on the public blob, so
     passphrase-protected keys still report a fingerprint (Crow-style)."""
+    path = os.path.expanduser(path)
+    if os.path.isfile(path + ".pub"):
+        path += ".pub"
     try:
-        out = subprocess.run(["ssh-keygen", "-lf",
-                              os.path.expanduser(path)],
+        out = subprocess.run(["ssh-keygen", "-lf", path],
+                             stdin=subprocess.DEVNULL,
                              capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1573,32 +1611,81 @@ def key_fingerprint(path):
             "type": parts[-1].strip("()")}
 
 
-def discover_system_keys(fingerprints=True):
-    """Private keys sitting in ~/.ssh (Crow's automatic discovery).
-    fingerprints=False skips ssh-keygen (cheap enough for the sidebar)."""
-    base = os.path.expanduser("~/.ssh")
-    found = []
-    if not os.path.isdir(base):
-        return found
-    for name in sorted(os.listdir(base)):
-        if name.endswith(".pub"):
-            continue
-        path = os.path.join(base, name)
-        if not os.path.isfile(path):
-            continue
+def _is_private_key(path):
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    return b"PRIVATE KEY-----" in head or \
+        head.startswith(b"PuTTY-User-Key-File")
+
+
+def _config_identity_files():
+    """IdentityFile paths named in ~/.ssh/config (and files it Includes)."""
+    found, seen = [], set()
+
+    def read(path, depth):
+        path = os.path.expanduser(path)
+        if depth > 3 or path in seen:
+            return
+        seen.add(path)
         try:
-            with open(path, "rb") as fh:
-                head = fh.readline()
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
         except OSError:
+            return
+        for line in lines:
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2 or parts[0].startswith("#"):
+                continue
+            key, value = parts[0].lower(), parts[1].split("#")[0].strip()
+            value = value.strip('"')
+            if key == "identityfile" and "%" not in value:
+                found.append(os.path.expanduser(value))
+            elif key == "include":
+                for pattern in value.split():
+                    pattern = os.path.expanduser(pattern)
+                    if not os.path.isabs(pattern):
+                        pattern = os.path.expanduser("~/.ssh/" + pattern)
+                    for inc in sorted(glob.glob(pattern)):
+                        read(inc, depth + 1)
+    read("~/.ssh/config", 0)
+    return found
+
+
+def discover_system_keys(fingerprints=True):
+    """Private keys the user already has: files in ~/.ssh and its
+    subfolders, plus IdentityFile entries of ~/.ssh/config wherever they
+    live (Crow's automatic discovery). fingerprints=False skips
+    ssh-keygen (cheap enough for the sidebar)."""
+    base = os.path.expanduser("~/.ssh")
+    candidates = []
+    if os.path.isdir(base):
+        for root, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".")) \
+                if root == base else []  # one level of subfolders
+            for name in sorted(files):
+                if not name.endswith(".pub"):
+                    candidates.append(os.path.join(root, name))
+    candidates += _config_identity_files()
+    found, seen = [], set()
+    for path in candidates:
+        real = os.path.realpath(path)
+        if real in seen or not os.path.isfile(path) or \
+                not _is_private_key(path):
             continue
-        if b"PRIVATE KEY" not in head:
-            continue
-        if not fingerprints:
-            found.append({"name": name, "path": path})
-            continue
-        info = key_fingerprint(path)
-        if info:
-            found.append(dict({"name": name, "path": path}, **info))
+        seen.add(real)
+        if path.startswith(base + os.sep):
+            name = os.path.relpath(path, base)
+        else:
+            name = path.replace(os.path.expanduser("~"), "~", 1)
+        key = {"name": name, "path": path}
+        if fingerprints:
+            # A key whose fingerprint can't be read (old passphrase PEM
+            # without .pub) is still the user's key: list it anyway.
+            key.update(key_fingerprint(path) or {})
+        found.append(key)
     return found
 
 
@@ -2002,6 +2089,11 @@ def disconnect_host(record):
         reg.remove_session(name)
         return name
     return with_registry(kill)
+
+
+def outtrace_note(text):
+    from . import outtrace
+    outtrace.note("error", text)
 
 
 def other_session(exclude):

@@ -87,6 +87,29 @@ class KeyTests(unittest.TestCase):
         self.assertFalse(Path(self.user_home.name, ".ssh",
                               "crow_work").exists())
 
+    def test_existing_keys_made_outside_crow_are_listed(self):
+        home = Path(self.user_home.name)
+        (home / ".ssh" / "keys").mkdir(parents=True)
+        (home / "other").mkdir()
+
+        def keygen(path, *extra):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                            "-f", str(path), "-C", "t"] + list(extra),
+                           check=True, stdin=subprocess.DEVNULL)
+        keygen(home / ".ssh" / "keys" / "deploy")
+        keygen(home / "other" / "work")
+        # an old passphrase PEM key without .pub: no fingerprint readable
+        subprocess.run(["ssh-keygen", "-q", "-t", "rsa", "-b", "2048",
+                        "-m", "PEM", "-N", "secret1", "-f",
+                        str(home / ".ssh" / "legacy")],
+                       check=True, stdin=subprocess.DEVNULL)
+        (home / ".ssh" / "legacy.pub").unlink()
+        (home / ".ssh" / "config").write_text(
+            "Host w\n  IdentityFile ~/other/work\n")
+        listing = self.cli("keys").stdout
+        for name in ("keys/deploy", "~/other/work", "legacy"):
+            self.assertIn(name, listing)
+
     def test_key_import(self):
         self.cli("key", "add", "orig", "--passphrase", "")
         src = Path(self.user_home.name, ".ssh", "crow_orig")

@@ -24,10 +24,10 @@ crow doctor
 
 **"Xcode" / "Command Line Tools"를 설치하라고 나올 때**
 
-- 0.6.1부터 Apple Silicon(macOS 14 이상)과 Intel(macOS 15 이상)에는 미리
+- 0.6.1부터 macOS 15 이상(Apple Silicon·Intel 모두)에는 미리
   빌드한 패키지(bottle)가 깔리고, 파이썬도 Homebrew 것(`python@3.13`)을
   씁니다. 그래서 Command Line Tools가 없어도 됩니다.
-- 그 밖의 맥(예: macOS 13 이하, macOS 14 Intel)이나 `--build-from-source`,
+- 그 밖의 맥(macOS 14 이하)이나 `--build-from-source`,
   `--HEAD`로 설치하면 PTY 데몬(C)을 그 자리에서 컴파일하므로 Command Line
   Tools가 있어야 합니다.
 
