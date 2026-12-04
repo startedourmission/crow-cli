@@ -137,6 +137,10 @@ def compute_rects(tree, panes_by_id, x, y, w, h, zoomed=None):
     return rects
 
 
+# crow-session keeps 4 MiB of output for replay; one this big was cut.
+REPLAY_CUT = 4 * 1024 * 1024 - 256 * 1024
+
+
 class PaneRuntime(object):
     def __init__(self, pane, window):
         self.pane = pane
@@ -167,10 +171,19 @@ class PaneRuntime(object):
             if kind == "O":
                 if self.awaiting_replay and payload != b"\x1bc":
                     self.awaiting_replay = False
+                    # The daemon keeps only the last 4 MiB: a full replay
+                    # starts mid-stream, and an app that redraws only
+                    # changed lines (claude) leaves just fragments.
+                    self.replay_cut = len(payload) >= REPLAY_CUT
                     self.screen.feed_replay(payload)
-                    # queries in old output were answered back then, and
-                    # old copies must not overwrite today's clipboard
-                    self.screen.responses = []
+                    # Queries in old output were answered back then —
+                    # unless nothing was attached when the app started
+                    # (a reverse agent launched on the server): an app
+                    # that has drawn nothing yet is still waiting for
+                    # them, so answer now. Old copies must never
+                    # overwrite today's clipboard.
+                    if not self.screen.is_blank():
+                        self.screen.responses = []
                     self.screen.clipboard = []
                 else:
                     self.screen.feed(payload)
@@ -1245,8 +1258,8 @@ class Client(object):
         return b"".join(out)
 
     # -- main loop ---------------------------------------------------------------
-    # A pane still blank this long after attach gets its PTY shrunk by a
-    # row and restored: a real size change makes the app repaint. A
+    # A pane still blank this long after attach (or whose replay was cut
+    # short) gets its PTY shrunk by a row and restored: a real size change makes the app repaint. A
     # same-size SIGWINCH is not enough (Node TUIs like claude ignore it)
     # and a replay cut mid-stream can leave nothing drawn.
     NUDGE_DELAY = 0.6
@@ -1259,8 +1272,10 @@ class Client(object):
             for runtime in self.runtimes:
                 rect = rects.get(runtime.id)
                 if not rect or rect[3] < 3 or runtime.conn is None or \
-                        not runtime.screen.is_blank():
+                        not (runtime.screen.is_blank() or
+                             getattr(runtime, "replay_cut", False)):
                     continue
+                runtime.replay_cut = False
                 try:
                     runtime.conn.send_size(rect[2], rect[3] - 1)
                 except socket.error:

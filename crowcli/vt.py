@@ -436,7 +436,14 @@ class Screen(object):
         self._eol_candidate = None
         if raw[:1] in ("<", ">", "="):
             # xterm/kitty keyboard modes, XTVERSION, DA2...: never SGR,
-            # cursor restore or mode changes on this screen.
+            # cursor restore or mode changes on this screen. The two
+            # queries get answers: some TUIs (agy) draw nothing until
+            # every startup query is answered.
+            if raw[:1] == ">" and raw[1:] in ("", "0"):
+                if final == "c":  # DA2: a VT220-class terminal
+                    self.responses.append(b"\x1b[>1;10;0c")
+                elif final == "q":  # XTVERSION
+                    self.responses.append(b"\x1bP>|crow-cli\x1b\\")
             return
         private = raw.startswith("?")
         values = self._params(raw)

@@ -193,7 +193,8 @@ class VtTests(unittest.TestCase):
         screen.feed(b"ab\x1b[s\x1b[>4;2m\x1b[>4m\x1b[>1u\x1b[<u\x1b[>0qcd")
         self.assertEqual("".join(c[0] for c in screen.grid[0][:4]), "abcd")
         self.assertFalse(any(c[1][5] for c in screen.grid[0]))  # underline
-        self.assertEqual(screen.responses, [])
+        # only the XTVERSION query (>0q) is answered; key modes are not
+        self.assertEqual(screen.responses, [b"\x1bP>|crow-cli\x1b\\"])
 
 
 class PaneAttachTests(unittest.TestCase):
@@ -281,6 +282,116 @@ class PaneAttachTests(unittest.TestCase):
         ])
         self.assertIn(b"__SZ__23 ", out2)
         self.assertNotIn(b"__SZ__23 80", out2)
+
+    def test_app_waiting_for_startup_replies_gets_them_on_attach(self):
+        # Like agy: ask DA1/DA2/XTVERSION, draw nothing until DA2 comes
+        # back. Nothing is attached when it starts (a reverse agent is
+        # launched on the server first), so attaching must answer.
+        script = Path(self.home.name, "waiter.py")
+        script.write_text(
+            "import os, sys, tty\n"
+            "tty.setraw(0)\n"
+            "os.write(1, b'\\x1b[>q\\x1b[c\\x1b[>c')\n"
+            "got = b''\n"
+            "while b'>1;' not in got:\n"
+            "    got += os.read(0, 64)\n"
+            "os.write(1, b'\\r\\nREADY_' + str(6 * 7).encode())\n"
+            "os.read(0, 1)\n")
+        self.cli("new", "-d", "-s", "demo", "--",
+                 "%s %s" % (sys.executable, script))
+        time.sleep(1.0)
+        self.assertNotIn("READY_42", self.cli("capture", "-t", "demo").stdout)
+        self.attach([(b"", 1.5), (b"\x02d", 1.0)])
+        self.assertIn("READY_42", self.cli("capture", "-t", "demo").stdout)
+
+    def test_broken_last_session_opens_a_working_one(self):
+        import json
+        self.cli("new", "-d", "-s", "demo", "--", "exec /bin/sh")
+        state_path = Path(self.home.name, "state.json")
+        state = json.loads(state_path.read_text())
+        broken = dict(state["sessions"][0], name="broken", windows=[],
+                      last_attached=time.time() + 100)
+        state["sessions"].append(broken)
+        state_path.write_text(json.dumps(state))
+        master, slave = pty.openpty()
+        import fcntl
+        fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", 24, 80, 0, 0))
+        proc = subprocess.Popen([CROW, "a"], stdin=slave, stdout=slave,
+                                stderr=slave, env=self.env)
+        os.close(slave)
+        out = b""
+        end = time.time() + 3
+        while time.time() < end:
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    out += os.read(master, 65536)
+                except OSError:
+                    break
+        self.assertIn("broken".encode(), out)
+        self.assertIn("sh-".encode(), out)  # demo's shell is on screen
+        os.write(master, b"\x02d")
+        end = time.time() + 10
+        while time.time() < end and proc.poll() is None:
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    out += os.read(master, 65536)
+                except OSError:
+                    break
+        proc.wait(timeout=10)
+        os.close(master)
+        self.assertEqual(proc.returncode, 0, out[-300:])
+        self.assertIn("broken", self.cli("ls").stdout)  # left for later
+
+    def test_cut_replay_asks_the_app_to_redraw(self):
+        # More output than the daemon keeps: the replay starts mid-stream,
+        # so the app is resized once to make it repaint (claude redraws
+        # only changed lines otherwise).
+        script = Path(self.home.name, "chatty.py")
+        script.write_text(
+            "import fcntl, signal, struct, sys, termios, time\n"
+            "def size():\n"
+            "    return fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\0' * 8)\n"
+            "last = [size()]\n"
+            "def redraw(*_):\n"
+            "    # like Node TUIs: a same-size SIGWINCH is ignored\n"
+            "    if size() == last[0]: return\n"
+            "    last[0] = size()\n"
+            "    sys.stdout.write('\\r\\nREDRAWN_%d' % (6 * 7)); sys.stdout.flush()\n"
+            "signal.signal(signal.SIGWINCH, redraw)\n"
+            "line = 'x' * 99 + '\\n'\n"
+            "for _ in range(46000): sys.stdout.write(line)\n"
+            "sys.stdout.write('FILLED\\n'); sys.stdout.flush()\n"
+            "while True: time.sleep(1)\n")
+        self.cli("new", "-d", "-s", "demo", "--",
+                 "%s %s" % (sys.executable, script))
+        deadline = time.time() + 20
+        while time.time() < deadline and "FILLED" not in \
+                self.cli("capture", "-t", "demo").stdout[-200:]:
+            time.sleep(0.3)
+        # The first attach changes the pane's size (a redraw anyway); the
+        # second one, at the same size, only redraws because of the cut.
+        self.attach([(b"", 2.0), (b"\x02d", 1.0)])
+        before = self.cli("capture", "-t", "demo").stdout.count("REDRAWN_42")
+        self.attach([(b"", 2.0), (b"\x02d", 1.0)])
+        after = self.cli("capture", "-t", "demo").stdout.count("REDRAWN_42")
+        self.assertGreater(after, before)
+
+    def test_drawn_screen_does_not_get_old_replies_again(self):
+        script = Path(self.home.name, "drawn.py")
+        script.write_text(
+            "import os, tty\n"
+            "tty.setraw(0)\n"
+            "os.write(1, b'\\x1b[c' + b'DRAWN')\n"
+            "got = b''\n"
+            "while True:\n"
+            "    got += os.read(0, 64)\n"
+            "    os.write(1, b'\\r\\nGOT_%d' % got.count(b'62;'))\n")
+        self.cli("new", "-d", "-s", "demo", "--",
+                 "%s %s" % (sys.executable, script))
+        time.sleep(1.0)
+        self.attach([(b"", 1.0), (b"\x02d", 1.0)])
+        self.assertNotIn("GOT_", self.cli("capture", "-t", "demo").stdout)
 
 
 if __name__ == "__main__":
