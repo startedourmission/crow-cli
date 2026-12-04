@@ -1141,6 +1141,15 @@ class MouseMenuTests(unittest.TestCase):
         self.assertIsNone(self.click_menu("취소", rects))
         self.assertIsNone(self.client.menu)
 
+    def test_prefix_m_opens_the_pane_menu(self):
+        # for terminals whose own right-click menu covers crow's (Orca)
+        rects = self.client._rects()
+        self.press(b"\x02", b"m", rects=rects)
+        self.assertIsNotNone(self.client.menu)
+        result = self.click_menu("좌우로 분할", rects)
+        self.assertEqual((result.action, result.arg),
+                         ("split-v", self.client.active_id))
+
     def test_prefix_x_confirms_in_place(self):
         rects = self.client._rects()
         self.press(b"\x02", b"x", rects=rects)

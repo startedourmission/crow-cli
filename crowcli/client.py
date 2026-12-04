@@ -37,6 +37,7 @@ HELP_KEYS = [
     ("{  }", "pane 자리 바꾸기 (앞 / 뒤 pane과)"),
     ("!", "pane을 새 윈도우로 떼어내기"),
     ("x", "pane 닫기"),
+    ("m", "pane 메뉴 (우클릭 메뉴와 같음)"),
     ("c", "새 윈도우"),
     ("n  p", "다음 / 이전 윈도우"),
     ("0-9", "윈도우 선택"),
@@ -3843,6 +3844,14 @@ class Client(object):
             return None
         if key == "$":
             self._rename_session_prompt(self._session_name)
+            return None
+        if key == "m":
+            # The right-click menu from the keyboard: in hosts whose own
+            # context menu covers crow's (Orca, some web terminals).
+            rect = rects.get(self.active_id)
+            if rect:
+                self._pane_menu(self.active_id, rect[0] + rect[2] // 2 - 8,
+                                rect[1] + rect[3] // 2)
             return None
         if key == "x":
             rect = rects.get(self.active_id)
