@@ -120,6 +120,82 @@ class KeyTests(unittest.TestCase):
         self.assertIn("ssh-bad", listing)
         self.assertIn("[ssh]", listing)
 
+    def test_split_and_new_window_in_ssh_reconnect_to_the_host(self):
+        import json
+        import time
+        self.cli("host", "add", "bad", "--address", "root@127.0.0.1",
+                 "--port", "1")
+        self.cli("ssh", "bad", "-d")
+        self.cli("split-window", "-t", "ssh-bad")
+        self.cli("new-window", "-t", "ssh-bad")
+        self.cli("split-window", "-t", "ssh-bad:0.0", "--", "sh")
+        state = json.loads(Path(self.home.name, "state.json").read_text())
+        session = state["sessions"][0]
+        panes = [p for w in session["windows"] for p in w["panes"]]
+        self.assertEqual(len(panes), 4)
+        first = panes[0]["command"]
+        self.assertIn("root@127.0.0.1", first)
+        ssh_panes = [p for p in panes if p["command"] == first]
+        self.assertEqual(len(ssh_panes), 3)  # split + new window too
+        for pane in ssh_panes:
+            self.assertEqual(pane["meta"]["ssh_host"], "root@127.0.0.1")
+        local = [p for p in panes if p["command"] != first]
+        self.assertEqual(local[0]["command"], "sh")
+        self.assertNotIn("ssh_host", local[0]["meta"])
+        # the explicit "sh" split sits right after pane 0: [ssh, sh, ssh]
+        for target in ("ssh-bad:0.2", "ssh-bad:1"):
+            deadline, screen = time.time() + 10, ""
+            while time.time() < deadline and "Enter: 다시 접속" not in screen:
+                time.sleep(0.2)
+                screen = self.cli("capture", "-t", target).stdout
+            self.assertIn("ssh 연결이 끊겼습니다", screen, target)
+
+    def test_prefix_split_and_new_window_while_attached_to_ssh(self):
+        import fcntl
+        import json
+        import pty
+        import select
+        import struct
+        import termios
+        import time
+        self.cli("host", "add", "bad", "--address", "root@127.0.0.1",
+                 "--port", "1")
+        self.cli("ssh", "bad", "-d")
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", 24, 100, 0, 0))
+        proc = subprocess.Popen([CROW, "attach", "-t", "ssh-bad"],
+                                stdin=slave, stdout=slave, stderr=slave,
+                                env=self.env)
+        os.close(slave)
+        out = b""
+
+        def drain(wait):
+            nonlocal out
+            end = time.time() + wait
+            while time.time() < end:
+                if select.select([master], [], [], 0.05)[0]:
+                    try:
+                        out += os.read(master, 65536)
+                    except OSError:
+                        break
+        drain(2.0)
+        for data, wait in [(b"\x02%", 2.0), (b"\x02c", 2.0),
+                           (b"\x02d", 2.0)]:
+            os.write(master, data)
+            drain(wait)
+        proc.wait(timeout=10)
+        os.close(master)
+        self.assertEqual(proc.returncode, 0, out[-600:])
+        state = json.loads(Path(self.home.name, "state.json").read_text())
+        windows = state["sessions"][0]["windows"]
+        self.assertEqual([len(w["panes"]) for w in windows], [2, 1])
+        first = windows[0]["panes"][0]["command"]
+        for win in windows:
+            for pane in win["panes"]:
+                self.assertEqual(pane["command"], first)
+                self.assertEqual(pane["meta"]["ssh_host"], "root@127.0.0.1")
+
     def test_ssh_drop_prompts_and_disconnect_closes(self):
         import time
         self.cli("host", "add", "bad", "--address", "root@127.0.0.1",

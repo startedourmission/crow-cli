@@ -113,6 +113,38 @@ def spawn_pane(window, pane):
                      root=pane_root(window, pane), env=env or None)
 
 
+def pane_kind(window, pane):
+    """"reverse" (an agent whose tools run here), "ssh" (a shell on a
+    saved host) or "local"."""
+    meta = pane.get("meta", {}) or window.get("meta", {})
+    if meta.get("client_root") and meta.get("provider"):
+        return "reverse"
+    if meta.get("ssh_host"):
+        return "ssh"
+    return "local"
+
+
+def pane_clone(window, pane, command=None):
+    """(command, meta) for a new local-PTY pane next to `pane`: without
+    an explicit command, an ssh pane's copy connects to the same host
+    again; anything else runs `command` (None: a plain shell) here."""
+    meta = dict(pane.get("meta", {}) or window.get("meta", {}))
+    if command is None and pane_kind(window, pane) == "ssh":
+        command = pane.get("command")
+        if not command:
+            try:
+                command = ssh_command(host_record(
+                    meta.get("ssh_host_name") or meta["ssh_host"],
+                    registry_mod.load_registry()))
+            except (SystemExit, ValueError, KeyError):
+                command = None
+        if command:
+            return command, meta
+    meta.pop("ssh_host", None)
+    meta.pop("ssh_host_name", None)
+    return command, meta
+
+
 def spawn_window(window):
     for pane in registry_mod.window_panes(window):
         spawn_pane(window, pane)
@@ -791,8 +823,18 @@ def run_attach(name):
                     except EOFError:
                         pass
                 continue
-            if result.action in ("split-v", "split-h", "new") and \
-                    session["kind"].startswith("reverse"):
+            # What a new pane / window runs follows the pane it comes
+            # from (the one right-clicked, else the focused one): another
+            # instance of a reverse agent, ssh to the same host, or a
+            # local shell — whatever kind of session it sits in.
+            split_from = None
+            if result.action in ("split-v", "split-h", "new"):
+                split_from = (registry_mod.pane_by_id(window, result.arg)
+                              if isinstance(result.arg, str) else None) \
+                    or registry_mod.active_pane(window)
+            split_kind = pane_kind(window, split_from) if split_from \
+                else None
+            if split_kind == "reverse":
                 direction = {"split-v": "v", "split-h": "h"}.get(
                     result.action)
                 Client.leave_terminal()
@@ -800,11 +842,12 @@ def run_attach(name):
                       % ("pane" if direction else "창",
                          window.get("meta", {}).get("provider", "?")))
 
-                def add(reg, direction=direction):
+                def add(reg, direction=direction, from_id=split_from["id"]):
                     found = reg.find(name)
                     win = registry_mod.Registry.active_window(found)
                     add_reverse_pane(reg, found, win,
-                                     registry_mod.active_pane(win),
+                                     registry_mod.pane_by_id(win, from_id)
+                                     or registry_mod.active_pane(win),
                                      direction)
                 try:
                     with_registry(add)
@@ -822,18 +865,20 @@ def run_attach(name):
                 continue
             if result.action in ("split-v", "split-h"):
                 direction = "v" if result.action == "split-v" else "h"
-                target_pane = registry_mod.active_pane(window)
                 cwd = daemon_mod.info(
-                    target_pane["id"],
-                    root=pane_root(window, target_pane)) or target_pane["cwd"]
+                    split_from["id"],
+                    root=pane_root(window, split_from)) or split_from["cwd"]
 
-                def split(reg, direction=direction, cwd=cwd):
+                def split(reg, direction=direction, cwd=cwd,
+                          from_id=split_from["id"]):
                     found = reg.find(name)
                     win = registry_mod.Registry.active_window(found)
-                    target = registry_mod.active_pane(win)
+                    target = registry_mod.pane_by_id(win, from_id) or \
+                        registry_mod.active_pane(win)
+                    command, meta = pane_clone(win, target)
                     pane = reg.add_pane(win, cwd=cwd, direction=direction,
                                         target_id=target["id"],
-                                        meta=dict(target.get("meta", {})))
+                                        command=command, meta=meta)
                     spawn_pane(win, pane)
                 with_registry(split)
                 continue
@@ -859,14 +904,17 @@ def run_attach(name):
                 with_registry(move)
                 continue
             if result.action == "new":
-                target_pane = registry_mod.active_pane(window)
                 cwd = daemon_mod.info(
-                    target_pane["id"],
-                    root=pane_root(window, target_pane)) or target_pane["cwd"]
+                    split_from["id"],
+                    root=pane_root(window, split_from)) or split_from["cwd"]
+                command, meta = pane_clone(window, split_from)
+                if split_kind != "ssh":
+                    meta = None  # a plain shell window, as always
 
-                def create(reg):
+                def create(reg, command=command, meta=meta):
                     found = reg.find(name)
-                    win = reg.add_window(found, cwd=cwd)
+                    win = reg.add_window(found, cwd=cwd, command=command,
+                                         meta=meta)
                     spawn_window(win)
                 with_registry(create)
                 continue
@@ -1143,19 +1191,23 @@ def cmd_new_window(args):
         if words and words[0] == "--":
             words = words[1:]
         command = " ".join(words) if words else None
-        if session["kind"].startswith("reverse"):
+        current = registry_mod.Registry.active_window(session)
+        source = registry_mod.active_pane(current) if current else None
+        kind = pane_kind(current, source) if source else "local"
+        if kind == "reverse":
             reject_reverse_extras(command, args.directory)
-            current = registry_mod.Registry.active_window(session)
-            win, _pane = add_reverse_pane(
-                reg, session, current, registry_mod.active_pane(current))
+            win, _pane = add_reverse_pane(reg, session, current, source)
             if args.window_name:
                 win["name"] = args.window_name
             print("%s:%s" % (session["name"], win["name"]))
             return
+        meta = None
+        if kind == "ssh" and command is None:  # the same host again
+            command, meta = pane_clone(current, source)
         win = reg.add_window(session, name=args.window_name,
                              cwd=os.path.abspath(args.directory)
                              if args.directory else os.getcwd(),
-                             command=command)
+                             command=command, meta=meta)
         spawn_window(win)
         print("%s:%s" % (session["name"], win["name"]))
     with_registry(create)
@@ -1265,7 +1317,7 @@ def cmd_split_window(args):
         words = list(args.command or [])
         if words and words[0] == "--":
             words = words[1:]
-        if session["kind"].startswith("reverse"):
+        if pane_kind(win, target) == "reverse":
             reject_reverse_extras(words, args.directory)
             _win, pane = add_reverse_pane(reg, session, win, target,
                                           direction)
@@ -1278,10 +1330,11 @@ def cmd_split_window(args):
                               root=pane_root(win, target)) or target["cwd"]
         if args.directory:
             cwd = os.path.abspath(args.directory)
-        pane = reg.add_pane(win, cwd=cwd,
-                            command=" ".join(words) if words else None,
+        command, meta = pane_clone(win, target,
+                                   " ".join(words) if words else None)
+        pane = reg.add_pane(win, cwd=cwd, command=command,
                             direction=direction, target_id=target["id"],
-                            meta=dict(target.get("meta", {})))
+                            meta=meta)
         spawn_pane(win, pane)
         print("%s:%s.%d split %s" % (session["name"], win["name"],
                                      registry_mod.window_panes(

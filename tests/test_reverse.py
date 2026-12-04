@@ -143,6 +143,46 @@ class ReverseLocalTests(unittest.TestCase):
         refused = self.cli("split-window", "-t", "rag", "--", "vi")
         self.assertNotEqual(refused.returncode, 0)
 
+    def test_new_panes_follow_the_pane_they_come_from(self):
+        from crowcli.cli import pane_kind, pane_clone
+        win = {"meta": {}}
+        reverse_pane = {"meta": {"provider": "claude", "client_root": "/w",
+                                 "remote_host": "me@h"}}
+        ssh_pane = {"command": "ssh me@h", "meta": {
+            "ssh_host": "me@h", "ssh_host_name": "h"}}
+        shell = {"meta": {}}
+        self.assertEqual(pane_kind(win, reverse_pane), "reverse")
+        self.assertEqual(pane_kind(win, ssh_pane), "ssh")
+        self.assertEqual(pane_kind(win, shell), "local")
+        # a reverse window whose panes keep their meta on the window
+        self.assertEqual(pane_kind(reverse_pane, shell), "reverse")
+        self.assertEqual(pane_clone(win, ssh_pane),
+                         ("ssh me@h", ssh_pane["meta"]))
+        self.assertEqual(pane_clone(win, ssh_pane, "vi"), ("vi", {}))
+        self.assertEqual(pane_clone(win, shell), (None, {}))
+
+    def test_split_from_a_reverse_pane_in_a_local_session(self):
+        result = self.cli("new", "-d", "-s", "rag", "-c",
+                          self.ws.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        from unittest import mock
+        from crowcli import cli, registry
+        with mock.patch.dict(os.environ, self.env):
+            def add(reg):
+                session = reg.find("rag")
+                win = session["windows"][0]
+                target = registry.active_pane(win)
+                target["meta"] = {"provider": "fake",
+                                  "client_root": os.path.realpath(
+                                      self.ws.name),
+                                  "server_home": self.home.name}
+            cli.with_registry(add)
+        split = self.cli("split-window", "-t", "rag")
+        self.assertEqual(split.returncode, 0, split.stderr)
+        self.assertIn("(agent)", split.stdout)
+        self.assertTrue(self.wait_capture("rag:0.1", "client workspace is"),
+                        "split from a reverse pane did not start the agent")
+
     def test_session_where_names_host_agent_and_folder(self):
         from crowcli.cli import session_where
         remote = {"kind": "reverse-agent", "windows": [{"meta": {
