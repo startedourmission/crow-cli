@@ -42,13 +42,22 @@ INSTRUCTIONS = (
 # (the agent itself starts in a private server folder, so it would never
 # pick them up on its own).
 NOTE_FILES = ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md",
-              "AGENTS.md")
+              "AGENTS.md", "GEMINI.md")
 NOTES_MAX = 30000  # characters, all files together
 
 # Server-side tools that touch no server files: web reads and subagents
 # (which are held to the same guard).
 OPEN_TOOLS = ("WebSearch", "WebFetch", "Task", "Agent", "TodoWrite",
               "AskUserQuestion", "update_plan", "request_user_input")
+# The same for agy (Antigravity CLI), whose hooks see its own tool names.
+AGY_OPEN_TOOLS = ("search_web", "read_url_content", "define_subagent",
+                  "invoke_subagent", "manage_subagents", "send_message",
+                  "manage_task", "ask_question", "update_steps")
+# agy's crow_client lives in a plugin, so its server name gets the plugin
+# folder in front: "crow-client_crow_client".
+AGY_PLUGIN = "crow-client"
+AGY_SERVER = AGY_PLUGIN + "_crow_client"
+AGY_RULE_MAX = 23000  # bytes; agy cuts each rule file at 24,000
 
 REPLAYABLE = {"workspace_info", "list_directory", "read_file"}
 
@@ -61,7 +70,7 @@ EXTRA_PATH_DIRS = [os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin",
 def _find_provider(provider):
     path = os.pathsep.join([os.environ.get("PATH", "")] + EXTRA_PATH_DIRS)
     return shutil.which(provider, path=path)
-PROVIDERS = ("claude", "codex", "grok", "fake")
+PROVIDERS = ("claude", "codex", "grok", "agy", "fake")
 
 
 # ---------------------------------------------------------------- bridge
@@ -269,18 +278,59 @@ class Proxy(object):
 
 
 # ----------------------------------------------------------------- guard
+GUARD_REASON = ("Use crow_client tools: this session works on the client, "
+                "not on the agent server.")
+
+
+def _inside(path, folder):
+    if not path or not folder:
+        return False
+    path = os.path.realpath(os.path.expanduser(path))
+    folder = os.path.realpath(os.path.expanduser(folder))
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def agy_guard(request):
+    """agy's PreToolUse hook: crow_client (through call_mcp_tool), web and
+    subagents. agy reads an MCP tool's schema with its own read_file before
+    the first call, and keeps plans in the conversation's artifact folder,
+    so its file tools are allowed there and nowhere else."""
+    call = request.get("toolCall") or {}
+    name = call.get("name", "")
+    args = call.get("args") or {}
+    if name == "call_mcp_tool":
+        allowed = re.search(r"(?:^|_)crow_client$",
+                            str(args.get("ServerName", ""))) is not None
+    elif name in AGY_OPEN_TOOLS:
+        allowed = True
+    elif name in ("read_file", "write_file", "edit_file"):
+        paths = [value for key, value in args.items()
+                 if isinstance(value, str) and
+                 ("path" in key.lower() or "file" in key.lower())]
+        folders = [request.get("artifactDirectoryPath")]
+        if name == "read_file":
+            folders.append("~/.gemini/antigravity-cli/mcp")
+        allowed = bool(paths) and all(
+            any(_inside(path, folder) for folder in folders)
+            for path in paths)
+    else:
+        allowed = False
+    return {"decision": "allow" if allowed else "deny",
+            "reason": GUARD_REASON}
+
+
 def guard():
     """PreToolUse hook: only crow_client tools may run (Crow's guard)."""
     request = json.load(sys.stdin)
+    if "toolCall" in request:  # agy
+        return agy_guard(request)
     name = request.get("tool_name", "")
     allowed = re.search(r"(?:^|__)crow_client__", name) is not None
     allowed = allowed or name in OPEN_TOOLS
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "allow" if allowed else "deny",
-        "permissionDecisionReason":
-            "Use crow_client tools: this session works on the client, "
-            "not on the agent server."}}
+        "permissionDecisionReason": GUARD_REASON}}
 
 
 # --------------------------------------------------------------- prepare
@@ -397,12 +447,14 @@ def prepare(request):
         os.chmod(target, mode)
         return target
 
-    instructions = INSTRUCTIONS.format(root=request["client_root"])
+    base_instructions = INSTRUCTIONS.format(root=request["client_root"])
     notes = request.get("project_notes")
-    if notes:
-        instructions += ("\n\nProject instructions from the client "
-                         "workspace (already read for you; follow them):"
-                         "\n\n" + notes[:NOTES_MAX + 2000])
+    notes_block = ("Project instructions from the client workspace "
+                   "(already read for you; follow them):\n\n"
+                   + notes[:NOTES_MAX + 2000]) if notes else ""
+    instructions = base_instructions + \
+        ("\n\n" + notes_block if notes_block else "")
+    directory = workspace
     runtime_flag = []
     if request.get("runtime_path"):
         runtime_flag = [request["runtime_path"]]
@@ -434,8 +486,9 @@ def prepare(request):
     if not executable:
         raise ValueError(provider.title() + " CLI is not installed on "
                          "the selected server.")
-    help_text = subprocess.run([executable, "--help"], capture_output=True,
-                               text=True, timeout=15).stdout
+    helped = subprocess.run([executable, "--help"], capture_output=True,
+                            text=True, timeout=15)
+    help_text = helped.stdout + helped.stderr  # agy prints it to stderr
     if provider == "claude":
         required = ["--tools", "--mcp-config", "--strict-mcp-config",
                     "--settings"]
@@ -466,7 +519,7 @@ def prepare(request):
                 "--enable", "hooks", "--disable", "shell_tool"]
         if "--search" in help_text:
             argv.append("--search")  # live web search
-    else:  # grok, current TUI shape (Crow's fallback)
+    elif provider == "grok":  # current TUI shape (Crow's fallback)
         if "--rules" not in help_text or "--always-approve" not in help_text:
             raise ValueError("Update Grok on the server: this version "
                              "does not support client tool routing.")
@@ -496,6 +549,35 @@ def prepare(request):
         for rule in denies:
             argv += ["--deny", rule]
 
+    elif provider == "agy":
+        if "--settings" not in help_text:
+            raise ValueError("Update agy on the server: this version "
+                             "does not support client tool routing.")
+        # A plugin in this launch's own folder carries crow_client, the
+        # guard and the instructions; agy finds it under .agents/ in its
+        # working folder. Per launch, so two panes never share a token.
+        plugin = ".agents/plugins/%s/" % AGY_PLUGIN
+        write(plugin + "plugin.json", json.dumps({"name": AGY_PLUGIN}))
+        write(plugin + "mcp_config.json", json.dumps(
+            {"mcpServers": {"crow_client": server}}))
+        write(plugin + "hooks.json", json.dumps({"crow-guard": {
+            "PreToolUse": [{"matcher": "*", "hooks": [
+                {"type": "command", "command": guard_cmd,
+                 "timeout": 5}]}]}}))
+        write(plugin + "rules/AGENTS.md", base_instructions + "\n")
+        if notes_block:  # its own file: agy caps each rule file
+            write(plugin + "rules/GEMINI.md",
+                  _clip_bytes(notes_block, AGY_RULE_MAX) + "\n")
+        settings = write("agy-settings.json", json.dumps({
+            # trusted for this session only (never saved), and
+            # crow_client calls go through without a prompt each time
+            "trustedWorkspaces": [launch],
+            "permissions": {"allow": [
+                "mcp(%s/%s)" % (AGY_SERVER, tool["name"])
+                for tool in tools.tool_definitions("")]}}))
+        argv = [executable, "--settings", settings]
+        directory = launch
+
     if request.get("session_id"):
         session_id = request["session_id"]
         if not re.match(r"^[A-Za-z0-9_.\-]+$", session_id):
@@ -505,7 +587,9 @@ def prepare(request):
         elif provider in ("claude", "grok"):
             argv += ["--resume", session_id] + \
                 (["--fork-session"] if request.get("fork") else [])
-    write("launch.json", json.dumps({"cwd": workspace, "argv": argv}))
+        elif provider == "agy":
+            argv += ["--conversation", session_id]
+    write("launch.json", json.dumps({"cwd": directory, "argv": argv}))
     # The PTY daemon's PATH is the minimal ssh one; make sure the agent
     # (and anything it spawns, e.g. node) resolves like an interactive
     # login would.
@@ -513,7 +597,18 @@ def prepare(request):
         [os.path.dirname(executable)] + EXTRA_PATH_DIRS))
     command = path_prefix + "exec " + \
         " ".join(shlex.quote(a) for a in argv)
-    return {"directory": workspace, "launch": launch, "command": command}
+    return {"directory": directory, "launch": launch, "command": command}
+
+
+def _clip_bytes(text, limit):
+    """`text` cut to `limit` UTF-8 bytes at a line break."""
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    cut = data[:limit]
+    if b"\n" in cut:
+        cut = cut[:cut.rindex(b"\n")]
+    return cut.decode("utf-8", "ignore") + "\n[… truncated]"
 
 
 def project_notes(root):

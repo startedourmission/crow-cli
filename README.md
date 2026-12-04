@@ -168,7 +168,7 @@ crow kill-session -t work
 
 ## 리버스 에이전트
 
-에이전트 CLI(`claude` / `codex` / `grok`)는 **서버에서 서버의 로그인으로**
+에이전트 CLI(`claude` / `codex` / `grok` / `agy`)는 **서버에서 서버의 로그인으로**
 돌고, 파일 읽기 · 쓰기와 셸 명령은 전부 **이 컴퓨터의 작업 폴더**에서
 실행됩니다.
 
@@ -209,9 +209,14 @@ crow kill-session -t work
 - **웹 검색 · 웹페이지 읽기**와 **하위 에이전트**: 서버 파일을 건드리지
   않아서 켜 둡니다. 하위 에이전트도 같은 가드에 걸려 crow_client 도구만
   씁니다. (claude: `WebSearch` · `WebFetch` · `Task`, codex: `--search`와
-  multi_agent, grok: 웹 도구와 subagent)
+  multi_agent, grok: 웹 도구와 subagent, agy: `search_web`과 subagent)
+- **agy(Antigravity CLI)**: 실행마다 새 폴더를 만들고 그 안의
+  `.agents/plugins/crow-client/`에 crow_client MCP · 가드 훅 · 지시문을
+  둡니다. 그 폴더는 이번 실행에서만 신뢰하고(설정에 저장 안 함),
+  crow_client 호출만 미리 허용합니다. 이전 대화 목록은 아직 claude ·
+  codex만 지원합니다.
 - **프로젝트 지시문**: 작업 폴더의 `CLAUDE.md` · `.claude/CLAUDE.md` ·
-  `CLAUDE.local.md` · `AGENTS.md`를 시작할 때 읽어 에이전트 지시문에 붙입니다
+  `CLAUDE.local.md` · `AGENTS.md` · `GEMINI.md`를 시작할 때 읽어 에이전트 지시문에 붙입니다
   (합쳐서 3만 자까지). 에이전트는 서버의 별도 폴더에서 떠서 그대로 두면 이
   파일들을 못 봅니다. `@` 가져오기와 `.claude/` 안의 스킬 · 명령은 아직
   반영하지 않습니다.

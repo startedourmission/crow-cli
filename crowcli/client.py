@@ -2217,7 +2217,7 @@ class Client(object):
                 target += " · ✗ " + cached["state"]
         rows = [{"kind": "target", "label": target + "  (Tab 변경)"}]
         providers = ["fake"] if self._pending_local else \
-            ["claude", "codex", "grok"]
+            ["claude", "codex", "grok", "agy"]
         for provider in providers:
             rows.append({"kind": "provider",
                          "label": provider + " 실행",

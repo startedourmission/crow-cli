@@ -593,6 +593,9 @@ class ReverseCapabilityTests(unittest.TestCase):
             path = Path(self.bin, name)
             path.write_text("#!/bin/sh\necho '%s'\n" % text)
             path.chmod(0o755)
+        agy = Path(self.bin, "agy")  # its --help goes to stderr
+        agy.write_text("#!/bin/sh\necho '  --settings  JSON' >&2\n")
+        agy.chmod(0o755)
         patcher = mock.patch.dict(os.environ, HOME=self.home,
                                   PATH=self.bin + ":/usr/bin:/bin")
         patcher.start()
@@ -644,6 +647,77 @@ class ReverseCapabilityTests(unittest.TestCase):
             finally:
                 sys.stdin = old
             self.assertEqual(decision, "allow" if allowed else "deny", name)
+
+    def test_agy_gets_crow_client_guard_and_rules_in_its_own_folder(self):
+        notes = "--- AGENTS.md ---\n" + "한글 규칙\n" * 5000
+        request = {"provider": "agy", "client_id": "cid",
+                   "client_root": self.ws, "bridge_port": 1, "token": "t",
+                   "python": sys.executable, "project_notes": notes}
+        prepared = reverse.prepare(request)
+        launch = prepared["launch"]
+        # per launch, so two panes on one folder never share a token
+        self.assertEqual(prepared["directory"], launch)
+        self.assertNotEqual(reverse.prepare(request)["launch"], launch)
+        plugin = Path(launch, ".agents", "plugins", "crow-client")
+        servers = json.loads((plugin / "mcp_config.json").read_text())
+        self.assertIn("agent-proxy",
+                      servers["mcpServers"]["crow_client"]["args"])
+        hooks = json.loads((plugin / "hooks.json").read_text())
+        command = hooks["crow-guard"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("agent-guard", command)
+        self.assertIn(self.ws, (plugin / "rules" / "AGENTS.md").read_text())
+        rules = (plugin / "rules" / "GEMINI.md").read_text()
+        self.assertIn("한글 규칙", rules)
+        self.assertLessEqual(len(rules.encode()), reverse.AGY_RULE_MAX + 50)
+        argv = json.loads(Path(launch, "launch.json").read_text())["argv"]
+        settings = json.loads(Path(argv[argv.index("--settings") + 1])
+                              .read_text())
+        self.assertEqual(settings["trustedWorkspaces"], [launch])
+        self.assertIn("mcp(crow-client_crow_client/shell)",
+                      settings["permissions"]["allow"])
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        resumed = reverse.prepare(dict(request, session_id="abc-1"))
+        argv = json.loads(Path(resumed["launch"], "launch.json")
+                          .read_text())["argv"]
+        self.assertEqual(argv[-2:], ["--conversation", "abc-1"])
+
+    def test_agy_guard(self):
+        import io
+        artifacts = os.path.join(self.home, "brain", "c1")
+        schemas = os.path.join(self.home, ".gemini", "antigravity-cli",
+                               "mcp", "crow-client_crow_client")
+
+        def decide(name, args):
+            old = sys.stdin
+            sys.stdin = io.StringIO(json.dumps({
+                "toolCall": {"name": name, "args": args},
+                "artifactDirectoryPath": artifacts}))
+            try:
+                return reverse.guard()["decision"]
+            finally:
+                sys.stdin = old
+        cases = [
+            ("call_mcp_tool", {"ServerName": "crow-client_crow_client",
+                               "ToolName": "shell"}, "allow"),
+            ("call_mcp_tool", {"ServerName": "notion", "ToolName": "x"},
+             "deny"),
+            ("call_mcp_tool", {"ServerName": "evil_crow_client_x"}, "deny"),
+            ("search_web", {"query": "x"}, "allow"),
+            ("invoke_subagent", {}, "allow"),
+            ("run_command", {"CommandLine": "pwd"}, "deny"),
+            ("read_file", {"Path": "/etc/hosts"}, "deny"),
+            ("read_file", {"Path": schemas + "/shell.json"}, "allow"),
+            ("read_file", {"Path": schemas + "/../../../settings.json"},
+             "deny"),
+            ("write_file", {"TargetFile": schemas + "/x.json"}, "deny"),
+            ("write_file", {"TargetFile": artifacts + "/plan.md"}, "allow"),
+            ("edit_file", {"TargetFile": artifacts + "/plan.md",
+                           "Other": "/etc/passwd"}, "allow"),
+            ("write_file", {}, "deny"),
+            ("swarm", {}, "deny"),
+        ]
+        for name, args, expected in cases:
+            self.assertEqual(decide(name, args), expected, (name, args))
 
     def test_project_notes_reach_the_instructions(self):
         Path(self.ws, "CLAUDE.md").write_text("Use tabs. 한글 OK\n")
