@@ -280,8 +280,8 @@ class PaneAttachTests(unittest.TestCase):
             (b"printf '__SZ__'; stty size\n", 1.0),
             (b"\x02d", 1.0),
         ])
-        self.assertIn(b"__SZ__22 ", out2)  # 24 - tab row - status bar
-        self.assertNotIn(b"__SZ__22 80", out2)
+        self.assertIn(b"__SZ__21 ", out2)  # 24 - bar - rule - closing rule
+        self.assertNotIn(b"__SZ__21 80", out2)
 
     def test_app_waiting_for_startup_replies_gets_them_on_attach(self):
         # Like agy: ask DA1/DA2/XTVERSION, draw nothing until DA2 comes

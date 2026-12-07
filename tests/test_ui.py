@@ -388,7 +388,7 @@ class UiTests(unittest.TestCase):
             if select.select([master], [], [], 0.05)[0]:
                 os.read(master, 65536)
         os.write(master, b"\x1b[<0;40;5M")
-        time.sleep(0.3)
+        time.sleep(1.0)  # let the client read it, even on a loaded box
         proc.send_signal(signal.SIGHUP)
         proc.wait(timeout=10)
         os.close(master)
@@ -1739,7 +1739,7 @@ class WindowTabTests(unittest.TestCase):
         self.assertEqual([b[2] for b in tabs],
                          [("window", 0), ("window", 1), ("window", 2)])
         # One row: Hosts/Files, the session, │, the tabs; hints at the end.
-        session_end = len(" Hosts ▾") + len(" Files ") + len(" demo | shell ")
+        session_end = len(" Hosts │ Files │ demo | shell ")
         self.assertEqual(tabs[0][0], session_end + 2)  # after the │
         self.assertIn(client.SESSION_STYLE + b" demo | shell ", bar)
         self.assertIn(b"C-b ? help \x1b[0m\x1b[2;1H", bar)  # then the rule
@@ -1792,10 +1792,12 @@ class WindowTabTests(unittest.TestCase):
             self.assertFalse(Client.sidebar_open)
             self.assertEqual(client._area()[0], 0)  # panes take the width
             self.assertEqual(client._sidebar_chunk(), b"")
-            self.assertIn(b" Hosts ", client._bar_chunk())
+            self.assertIn(theme.besc(theme.TEXT) + b" Hosts ",
+                          client._bar_chunk())  # closed: plain, like a tab
             client._input(click, {})
             self.assertTrue(Client.sidebar_open)
-            self.assertIn(b" Hosts \xe2\x96\xbe", client._bar_chunk())
+            self.assertIn(theme.besc(theme.SELECTED) + b" Hosts ",
+                          client._bar_chunk())  # open: the chip
             client.explorer_open = True  # Hosts takes the left side back
             client._input(click, {})
             self.assertFalse(client.explorer_open)

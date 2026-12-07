@@ -363,6 +363,7 @@ class Client(object):
         self.last_active_pane_id = None
         self._outer_modes = None
         self._last_bar = 0.0
+        self._last_chrome = None  # what the last _render sent besides panes
         self._prefix_pending = False
         self._repeat_until = 0.0  # tmux repeat-time after C-b arrow
         self._early_input = b""  # keys typed during the colour probe
@@ -392,13 +393,14 @@ class Client(object):
         return content, content, content + 1
 
     TOP = 2  # the bar (row 1) and the rule under it (row 2)
+    BOTTOM = 1  # a closing rule on the last row
 
     def _area(self):
         cols, rows = self._winsize()
         _content, _divider, pane_x = self._sidebar_span()
-        # rows 1-2: the bar and its rule; everything below is panes
+        # rows 1-2: the bar and its rule; last row: the closing rule
         return pane_x, self.TOP, max(1, cols - pane_x), \
-            max(1, rows - self.TOP)
+            max(1, rows - self.TOP - self.BOTTOM)
 
     def _rects(self):
         panes = dict((p["id"], p) for p in
@@ -493,7 +495,8 @@ class Client(object):
             # Reserve the last row: the outer terminal's scroll region is
             # everything above it, so nothing (scrolling, full-width
             # writes, app redraws) can ever roll over the status bar.
-            region = ("\x1b[%d;%dr" % (1 + Client.TOP, max(1 + Client.TOP, rows))).encode()
+            region = ("\x1b[%d;%dr" % (1 + Client.TOP,
+                                max(1 + Client.TOP, rows - Client.BOTTOM))).encode()
             if Client._term_active:
                 # Straight back from a window switch: same screen, modes
                 # still on; just wipe the old window's cells.
@@ -502,6 +505,7 @@ class Client(object):
                 out.write(b"\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h"
                           + region)
             Client._term_active = True
+            self._last_chrome = None  # the screen was just wiped
             out.flush()
             self._probe_outer_colors(out, stdin_fd)
             for runtime in self.runtimes:
@@ -1096,6 +1100,8 @@ class Client(object):
                 if attr != DEFAULT_ATTR:
                     chunks.append(b"\x1b[0m")
             runtime.screen.mark_clean()
+        panes_drawn = bool(chunks)
+        chunks = [b"".join(chunks)]
         chunks.append(self._sidebar_chunk())
         chunks.append(self._borders(rects))
         if self.explorer_open:
@@ -1110,8 +1116,13 @@ class Client(object):
         if self.menu is not None:
             chunks.append(self._menu_chunk())
         chunks.append(self._cursor_chunk(rects))
-        out.write(b"".join(chunks))
-        out.flush()
+        chrome = b"".join(chunks[1:])
+        # The idle refresh (clock, connection states) repaints the same
+        # chrome over and over; send it only when something changed.
+        if force or panes_drawn or chrome != self._last_chrome:
+            out.write(b"".join(chunks))
+            out.flush()
+            self._last_chrome = chrome
         self._last_draw = time.time()
         self._last_bar = self._last_draw
 
@@ -1127,12 +1138,13 @@ class Client(object):
         """[Hosts][Files] session │ window tabs + ……… clock · keys."""
         cols, _rows = self._winsize()
         hosts_open = Client.sidebar_open and not self.explorer_open
-        hosts = " Hosts ▾" if hosts_open else self.HOSTS_LABEL
-        files = " Files ▾" if self.explorer_open else self.FILES_LABEL
+        # Same shape as the window tabs: equal padding, │ between, and
+        # only the open one is a chip.
+        hosts, files = self.HOSTS_LABEL, self.FILES_LABEL
         left, right = self._bar_text(cols)
         tabs = self._window_tabs()
         need = sum(self._width(label) + 1 for label, _ in tabs) + 4
-        fixed = self._width(hosts + files + left) + 1
+        fixed = self._width(hosts + files + left) + 2
         if fixed + need + self._width(right) > cols:
             right = " %s " % time.strftime("%H:%M")
         if fixed + need + self._width(right) > cols:
@@ -1153,10 +1165,11 @@ class Client(object):
                 bar.append((col, col + width, action))
             col += width
             return True
-        put(theme.SELECTED if hosts_open else theme.ACCENT, hosts,
-            "sidebar")
-        put(theme.SELECTED if self.explorer_open else theme.ACCENT, files,
+        put(theme.SELECTED if hosts_open else theme.TEXT, hosts, "sidebar")
+        put(theme.LINE, "│")
+        put(theme.SELECTED if self.explorer_open else theme.TEXT, files,
             "explorer")
+        put(theme.LINE, "│")
         put(theme.ACCENT_BOLD, left)
         tab_hits = []
         limit = cols - self._width(right)
@@ -1188,15 +1201,34 @@ class Client(object):
         return b"\x1b[1;1H" + b"".join(body) + b"\x1b[0m"
 
     def _rule_chunk(self):
-        """Row 2: a full-width line; it meets the sidebar's divider."""
-        cols, _rows = self._winsize()
-        line = ["─"] * cols
+        """Row 2 and the last row: full-width lines that frame the panes.
+        Every vertical line (the sidebar's divider, the borders between
+        panes) meets them with ┬ / ┴, so no line ends in mid-air."""
+        cols, rows = self._winsize()
+        top, bottom = ["─"] * cols, ["─"] * cols
         if Client.sidebar_open and not self.explorer_open:
             divider = self._sidebar_span()[1]
             if 0 <= divider < cols:
-                line[divider] = "┬"
-        return (b"\x1b[2;1H" + theme.besc(theme.LINE)
-                + "".join(line).encode() + b"\x1b[0m")
+                top[divider], bottom[divider] = "┬", "┴"
+        try:
+            rects = self._rects() if len(self.runtimes) > 1 else {}
+        except Exception:  # no window yet (unit tests, early paint)
+            rects = {}
+        area_x, area_y, area_w, area_h = self._area()
+        for x, y, w, h in rects.values():
+            edges = ([x - 1] if x > area_x else []) + \
+                ([x + w] if x + w < area_x + area_w else [])
+            for edge in edges:  # each pane's own edge line(s)
+                if not 0 <= edge < cols:
+                    continue
+                if y == area_y:
+                    top[edge] = "┬"
+                if y + h == area_y + area_h:
+                    bottom[edge] = "┴"
+        line = theme.besc(theme.LINE)
+        return (b"\x1b[2;1H" + line + "".join(top).encode()
+                + ("\x1b[%d;1H" % rows).encode() + line
+                + "".join(bottom).encode() + b"\x1b[0m")
 
     def _cursor_chunk(self, rects):
         """Outer modes + real cursor position follow the active pane."""
@@ -1341,7 +1373,8 @@ class Client(object):
                 rects = self._rects()
                 self._apply_sizes(rects)
                 _, rows = self._winsize()
-                out.write(("\x1b[%d;%dr" % (1 + Client.TOP, max(1 + Client.TOP, rows))).encode())
+                out.write(("\x1b[%d;%dr" % (1 + Client.TOP,
+                                max(1 + Client.TOP, rows - Client.BOTTOM))).encode())
                 out.flush()
                 self._render(out, rects, force=True)
             if self._help_animating() or self._form_animating():

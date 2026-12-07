@@ -124,16 +124,16 @@ class CliTests(unittest.TestCase):
         self.assertIn(" demo · ".encode(), out)
         self.assertIn(theme.besc(theme.SELECTED) + b" 0 win0 ", out)  # tab
         self.assertIn(b"C-b d detach", out)
-        self.assertIn(b"__SIZE__22 52", out)  # 80 - sidebar(27) - divider; 24 - 2 bar rows
+        self.assertIn(b"__SIZE__21 52", out)  # 80 - sidebar(27) - divider; 24 - bar, rule, closing rule
         # The left sidebar is always drawn with sessions + hosts.
         self.assertNotIn(b"CROW-CLI", out)
         self.assertIn("세션".encode(), out)
         self.assertIn("호스트".encode(), out)
         self.assertIn(theme.besc(theme.OK) + "●".encode(), out)  # running
         # The bar and its rule hold rows 1-2 on the outer terminal
-        # (scroll region 3-24) and the bar is repainted while typing,
+        # (scroll region 3-23, row 24 is the closing rule) and the bar is repainted while typing,
         # not just once at attach.
-        self.assertIn(b"\x1b[3;24r", out)
+        self.assertIn(b"\x1b[3;23r", out)
         self.assertGreaterEqual(out.count(b" 0 win0 "), 4)
 
     def test_window_switch_prefix(self):
