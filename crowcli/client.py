@@ -366,7 +366,7 @@ class Client(object):
         self._outer_modes = None
         self._last_bar = 0.0
         self._last_chrome = None  # what the last _render sent besides panes
-        self._last_panel = 0  # rows of the host panel at the last _render
+        self._last_overlay = None  # what covered the panes last _render
         self._prefix_pending = False
         self._repeat_until = 0.0  # tmux repeat-time after C-b arrow
         self._early_input = b""  # keys typed during the colour probe
@@ -768,31 +768,12 @@ class Client(object):
         content, divider, _pane_x = self._sidebar_span()
         _x, _y, _w, area_h = self._area()
         data = self._sidebar_data
-        fail_style = theme.ALERT
         tone = {"32": theme.OK, "31": theme.ERR, "33": theme.WARN,
                 "37": theme.MUTED}
         plain = theme.TEXT
         heading = theme.MUTED
         action_style = theme.ACCENT
         lines = []  # (text, style, action)
-        notice = None
-        if self.notice_provider:
-            try:
-                notice = self.notice_provider()
-            except Exception:
-                notice = None
-        if notice:
-            lines.append((" ✗ 실패", fail_style, None))
-            text, chunk, used = str(notice), "", 0
-            for char in text:  # wrap by display width, not char count
-                w = char_width(char)
-                if used + w > content - 1 and chunk:
-                    lines.append((" " + chunk, fail_style, None))
-                    chunk, used = "", 0
-                chunk += char
-                used += w
-            if chunk:
-                lines.append((" " + chunk, fail_style, None))
         def mark(status, tone_style):
             """(right-hand text, style): a dot alone when all is well, the
             word too when it isn't."""
@@ -1117,12 +1098,13 @@ class Client(object):
     # -- rendering -------------------------------------------------------------
     def _render(self, out, rects, force=False):
         active = self._active()
-        # The host panel is only as tall as its rows: when it shrinks or
-        # closes, the panes under it must be redrawn whole.
-        panel = self._reverse_visible() if self.reverse_open else 0
-        if panel != self._last_panel:
+        # Popups, help, forms and the host panel sit on top of the panes:
+        # whenever one opens, closes, moves or changes size, the panes
+        # under it are redrawn whole, or its cells stay behind.
+        overlay = self._overlay_shape()
+        if overlay != self._last_overlay:
             force = True
-            self._last_panel = panel
+            self._last_overlay = overlay
         chunks = []
         for runtime in self.runtimes:
             rect = rects.get(runtime.id)
@@ -1241,6 +1223,27 @@ class Client(object):
         self._tab_buttons = tab_hits
         return b"\x1b[1;1H" + b"".join(body) + b"\x1b[0m"
 
+    NOTICE_TIME = 10.0  # seconds a failure stays in the closing rule
+
+    def _fresh_notice(self):
+        """The current failure text while it is new, else None."""
+        text = None
+        if self.notice_provider:
+            try:
+                text = self.notice_provider()
+            except Exception:
+                text = None
+        if not text:
+            self._notice_seen = None
+            return None
+        if not self._notice_seen or self._notice_seen[0] != text:
+            self._notice_seen = (text, time.time())
+        if time.time() - self._notice_seen[1] > self.NOTICE_TIME:
+            return None
+        return str(text).replace("\n", " ")
+
+    _notice_seen = None
+
     def _rule_chunk(self):
         """Row 2 and the last row: full-width lines that frame the panes.
         Every vertical line (the sidebar's divider, the borders between
@@ -1272,6 +1275,10 @@ class Client(object):
         where, hints = self._bar_text(cols)
         where = where.strip()
         where = " %s " % where if where else ""
+        place_style = theme.ACCENT_BOLD
+        notice = self._fresh_notice()
+        if notice:  # a small failure: one red line for a few seconds
+            where, place_style = " ✗ %s " % notice, theme.ERR
         foot = []
         if self._width(where) + self._width(hints) + 3 > cols:
             hints = ""
@@ -1293,7 +1300,7 @@ class Client(object):
             body = bottom[:start]
         else:
             body, tail = bottom, b""
-        bottom_bytes = (body[0].encode() + theme.besc(theme.ACCENT_BOLD)
+        bottom_bytes = (body[0].encode() + theme.besc(place_style)
                         + where.encode(errors="replace") + line
                         + "".join(body[lead:]).encode() + tail) \
             if where and body else "".join(body).encode() + tail
@@ -1524,6 +1531,7 @@ class Client(object):
                 result = self._input(b"", rects, flush_esc=True)
                 if result is not None:
                     return result
+                paint_due = True  # Esc closed something: show it now
 
     _focus_dirty = False
 
@@ -1621,7 +1629,7 @@ class Client(object):
             self._repeat_until = 0.0
         if unit == PREFIX:
             self._prefix_pending = True
-            if self._ime_saved is None:
+            if self._ime_saved is None:  # the command key comes in ABC
                 self._ime_saved = imswitch.to_latin()
             return None
         mouse = MOUSE_RE.match(unit)
@@ -2515,6 +2523,14 @@ class Client(object):
         if result is not None:
             self._explorer_result = result
 
+    def _overlay_shape(self):
+        menu = self.menu
+        return ((menu["x"], menu["y"], menu.get("title"),
+                 len(menu["items"])) if menu is not None else None,
+                bool(self.help_open),
+                self.form.get("kind") if self.form is not None else None,
+                self._reverse_visible() if self.reverse_open else 0)
+
     def _reverse_visible(self, rows=None):
         """Rows the panel lists: its content, capped by the screen."""
         area_h = self._area()[3]
@@ -2750,7 +2766,9 @@ class Client(object):
         columns = 2 if inner >= col_w * 2 + 2 else 1
         per_col = -(-len(HELP_KEYS) // columns)
         rows = [("", None),
-                ("  Ctrl-B 를 누른 다음:", theme.TEXT)]
+                ("  Ctrl-B 를 누른 다음:", theme.TEXT),
+                ("  한글 입력 중이면 Ctrl을 누른 채로 (Ctrl-B Ctrl-D = detach)",
+                 theme.MUTED)]
         rows.append(("", None))
         for i in range(per_col):
             parts = []
@@ -2766,10 +2784,9 @@ class Client(object):
                      "경계선 드래그 = 크기 조절", theme.MUTED))
         rows.append(("  pane 드래그 = 글자 선택·복사 (더블클릭 단어 · 세 번 줄)",
                      theme.MUTED))
-        rows.append(("  하단 탭 클릭 = 윈도우 전환 · + = 새 윈도우 · "
-                     "detach / help 도 클릭", theme.MUTED))
-        rows.append(("  왼쪽 탭: 세션·호스트 클릭 = 이동 · 세션 우클릭 = "
-                     "이름 바꾸기·삭제", theme.MUTED))
+        rows.append(("  위 탭 클릭 = 윈도우 전환 · + = 새 윈도우 · "
+                     "아래 detach / help 도 클릭", theme.MUTED))
+        rows.append(("  왼쪽 목록: 세션·호스트 클릭 = 메뉴", theme.MUTED))
         rows.append(("  Ctrl-V: 클립보드 이미지를 원격 pane에 경로로 첨부",
                      theme.MUTED))
         rows.append(("  사이드바 SSH 키: 생성·공개키 복사·이름 변경·삭제",
@@ -3917,12 +3934,20 @@ class Client(object):
 
     REPEAT_TIME = 0.5
 
+    # C-b then Ctrl+letter = C-b letter. A Korean input method holds a
+    # plain letter in its composition until the next key (so `C-b d` would
+    # wait for 한/영), but passes Ctrl+letter straight through. Tab, Enter
+    # and Ctrl-J keep their own meaning.
+    CTRL_AS_KEY = frozenset(range(1, 27)) - {9, 10, 13}
+
     def _prefix_unit(self, unit, rects):
         if unit == PREFIX:
             active = self._active()
             if active is not None:
                 active.conn.send("D", PREFIX)
             return None
+        if len(unit) == 1 and unit[0] in self.CTRL_AS_KEY:
+            unit = bytes([unit[0] + 0x60])  # Ctrl-D -> d
         if unit.startswith(b"\x1b"):
             # Arrow keys arrive as CSI/SS3 sequences.
             final = unit[-1:]

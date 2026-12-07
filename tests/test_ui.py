@@ -250,7 +250,9 @@ class UiTests(unittest.TestCase):
                 except (OSError, ValueError, KeyError):
                     pass
         self.addCleanup(stop_bridges)
-        out = self.attach([(b"", 4.0), (b"\x02d", 1.0)])
+        # The failure is said once on the plain terminal; Enter goes on.
+        out = self.attach([(b"", 4.0), (b"\r", 1.5), (b"\x02d", 1.0)])
+        self.assertIn("demo 열기 실패".encode(), out)
         self.assertIn(b"detached from other", out)  # crow opened a live one
         self.assertIn("demo", self.cli("ls").stdout)  # kept for a retry
 
@@ -459,6 +461,22 @@ class UiTests(unittest.TestCase):
         self.assertIn("note.txt", self.editor_marker.read_text())
         self.assertIn("2 pane(s)", self.cli("ls").stdout)
 
+    def test_popup_closed_with_esc_leaves_no_trace(self):
+        from crowcli.vt import Screen
+        self.cli("new", "-d", "-s", "demo", "-c", self.ws.name, "--",
+                 "seq 1 40; exec /bin/sh")
+        out = self.attach([
+            (b"\x1b[<2;5;4M", 0.8),  # right-click the session: popup
+            (b"\x1b", 1.0),          # a lone Esc closes it
+            (b"\x02d", 1.0),
+        ])
+        screen = Screen(80, 24)
+        screen.feed(out[:out.rindex(b"\x1b[?1049l")]
+                    if b"\x1b[?1049l" in out else out)
+        text = "\n".join("".join(c[0] for c in row) for row in screen.grid)
+        self.assertIn("세션 삭제".encode(), out)  # it was shown
+        self.assertNotIn("세션 삭제", text)       # and is gone
+
     def test_reverse_panel_starts_agent_and_switches(self):
         self.cli("new", "-d", "-s", "demo", "-c", self.ws.name, "--",
                  "exec /bin/sh")
@@ -562,9 +580,15 @@ class FailureDisplayTests(unittest.TestCase):
             "at": time.time()}
         out = client._sidebar_chunk()
         self.assertIn("실패 (인증 오류)".encode(), out)
-        self.assertIn("리버스 시작 실패".encode(), out)
-        self.assertIn(theme.besc(theme.ALERT), out)  # red background
-        self.assertIn("✗".encode(), out)
+        # No red block in the sidebar: a failure is one red line in the
+        # closing rule, for a few seconds.
+        self.assertNotIn(theme.besc(theme.ALERT), out)
+        self.assertNotIn("리버스 시작 실패".encode(), out)
+        rule = client._rule_chunk()
+        self.assertIn(theme.besc(theme.ERR) + " ✗ 리버스 시작 실패".encode(),
+                      rule)
+        client._notice_seen = (client._notice_seen[0], time.time() - 60)
+        self.assertNotIn("리버스 시작 실패".encode(), client._rule_chunk())
         # A failed host is red text on the normal sidebar, not a red block.
         state_row = re.search("\x1b\\[([\\d;]*)m✗ 실패 \\(인증".encode(),
                               out)
@@ -1949,8 +1973,11 @@ class KoreanPrefixTests(unittest.TestCase):
         from unittest import mock
         from crowcli import client as client_mod
         calls = []
+        def to_latin():
+            calls.append("latin")
+            return "KO"
         with mock.patch.object(client_mod.imswitch, "to_latin",
-                               lambda: calls.append("latin") or "KO"), \
+                               to_latin), \
                 mock.patch.object(client_mod.imswitch, "restore",
                                   lambda sid: calls.append(sid)):
             client = client_mod.Client(object())
@@ -1965,6 +1992,33 @@ class KoreanPrefixTests(unittest.TestCase):
             client._input(b"\x1b[A", {})
             self.assertEqual(calls[-1], "KO")
 
+
+    def test_switching_is_off_by_default(self):
+        import os
+        from unittest import mock
+        from crowcli import imswitch
+        picked = []
+        env = dict(os.environ)
+        env.pop("CROWCLI_IME_SWITCH", None)
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(imswitch, "current",
+                                  lambda: "com.apple.inputmethod.Korean"), \
+                mock.patch.object(imswitch, "select",
+                                  lambda sid: picked.append(sid) or True):
+            self.assertIsNone(imswitch.to_latin())  # it crashes Terminal.app
+            self.assertEqual(picked, [])
+
+    def test_prefix_then_ctrl_letter_is_the_letter(self):
+        # A Korean IME holds "d" (as ㅇ) until the next key, but sends
+        # Ctrl-D at once: C-b C-d must detach like C-b d.
+        from crowcli.client import Client
+        client = Client(object())
+        self.assertIsNone(client._input(b"\x02", {}))
+        result = client._input(b"\x04", {})
+        self.assertEqual(result.action, "detach")
+        client._input(b"\x02", {})
+        client._input(b"\x05", {})  # C-b C-e: the file explorer
+        self.assertTrue(client.explorer_open)
 
 
 class ThemeTests(unittest.TestCase):

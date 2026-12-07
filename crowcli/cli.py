@@ -13,6 +13,7 @@ import secrets
 import shlex
 import signal
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -468,11 +469,26 @@ def clear_stale_remote_port(record, port, token):
 
 
 def open_tunnel(args):
+    # ssh's complaints go to a small temp file, so a failure can say why.
+    errors = tempfile.TemporaryFile()
     proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+                            stdout=subprocess.DEVNULL, stderr=errors)
     proc.crow_started = time.time()
+    proc.crow_errors = errors
     return proc
+
+
+def tunnel_error(proc):
+    """The last line ssh wrote before it exited, if any."""
+    errors = getattr(proc, "crow_errors", None)
+    if errors is None:
+        return ""
+    try:
+        errors.seek(0)
+        lines = errors.read().decode(errors="replace").strip().splitlines()
+    except (OSError, ValueError):
+        return ""
+    return lines[-1][:160] if lines else ""
 
 
 def keep_bridge_tunnels(forwards, skip=None):
@@ -585,13 +601,25 @@ def ensure_reverse_forwards(reg, session, forwards):
         with FORWARD_LOCK:
             forwards[key] = open_tunnel(args)
         if local_sock:
-            started.append((forwards[key], local_sock))
+            started.append((key, args, local_sock))
     deadline = time.time() + 15
-    for proc, local_sock in started:
+    for key, args, local_sock in started:
+        tries = 1
         while time.time() < deadline and not os.path.exists(local_sock):
+            proc = forwards[key]
             if proc.poll() is not None:
-                raise SystemExit("crow-cli: ssh 소켓 포워드 실패 — "
-                                 "호스트 연결 상태를 확인하세요")
+                # Many ssh connections opened at once can be turned away
+                # by the server (sshd MaxStartups): try again before
+                # calling the session broken.
+                if tries >= 3:
+                    why = tunnel_error(proc)
+                    raise SystemExit("crow-cli: ssh 소켓 포워드 실패%s — "
+                                     "호스트 연결 상태를 확인하세요"
+                                     % (" (%s)" % why if why else ""))
+                tries += 1
+                time.sleep(0.5 * tries)
+                with FORWARD_LOCK:
+                    forwards[key] = open_tunnel(args)
             time.sleep(0.05)
     return forwards
 
@@ -658,7 +686,14 @@ def run_attach(name):
             raise SystemExit("crow-cli: 세션을 열 수 없습니다: %s" % why)
         if broken:
             unreachable.add(broken)
-            notice["text"] = "%s 열기 실패: %s" % (broken, why)
+            # Said once on the plain terminal; the next session opens
+            # clean, with no notice left on screen.
+            Client.leave_terminal()
+            eprint("crow-cli: ✗ %s 열기 실패: %s" % (broken, why))
+            try:
+                pause()
+            except EOFError:
+                pass
         return other_session(unreachable) or with_registry(
             lambda reg: new_local_session(reg, os.getcwd()))
 

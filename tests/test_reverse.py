@@ -586,6 +586,63 @@ class RuntimeStampTests(unittest.TestCase):
         self.assertIn("ensure_runtime(record)", source)
 
 
+class SocketForwardRetryTests(unittest.TestCase):
+    """A pane's -L forward that dies at once (the server turning away one
+    of many ssh connections opened together) is tried again before the
+    session is called broken."""
+
+    def test_a_forward_that_dies_once_is_reopened(self):
+        from crowcli import cli
+        home = tempfile.mkdtemp(prefix="cfh-", dir="/tmp")
+        saved = (cli.open_tunnel, cli.ensure_bridge,
+                 os.environ.get("CROWCLI_HOME"))
+        os.environ["CROWCLI_HOME"] = home
+        opened = []
+
+        class Proc(object):
+            def __init__(self, code):
+                self.code = code
+
+            def poll(self):
+                return self.code
+
+            def terminate(self):
+                pass
+
+        def open_tunnel(args):
+            forward = [a for a in args if a.endswith(".sock")
+                       or ".sock:" in a]
+            opened.append(args)
+            if forward and sum(1 for a in opened if a == args) == 1:
+                return Proc(255)  # turned away the first time
+            if forward:
+                Path(forward[0].split(":")[0]).touch()
+            return Proc(None)
+        cli.open_tunnel = open_tunnel
+        cli.ensure_bridge = lambda root: {"port": 4000, "token": "t"}
+        try:
+            meta = {"client_root": "/tmp", "remote_host": "u@h",
+                    "bridge_remote_port": 50000,
+                    "remote_socket": "/tmp/x/p1.sock"}
+            session = {"name": "rev", "kind": "reverse-agent", "windows": [
+                {"id": "w", "name": "w", "meta": dict(meta),
+                 "panes": [{"id": "p1", "meta": dict(meta)}],
+                 "layout": {"leaf": "p1"}}]}
+
+            class Reg(object):
+                data = {"sessions": [session]}
+            forwards = {}
+            cli.ensure_reverse_forwards(Reg(), session, forwards)
+            self.assertIsNone(forwards[("pane", "p1")].poll())
+            self.assertEqual(sum(1 for a in opened if "-L" in a), 2)
+        finally:
+            cli.open_tunnel, cli.ensure_bridge = saved[:2]
+            if saved[2] is None:
+                os.environ.pop("CROWCLI_HOME", None)
+            else:
+                os.environ["CROWCLI_HOME"] = saved[2]
+
+
 class BridgeWatchTests(unittest.TestCase):
     def test_dead_tool_tunnels_reopen_and_stale_ports_are_cleared(self):
         from unittest import mock

@@ -321,14 +321,21 @@ class PaneAttachTests(unittest.TestCase):
                                 stderr=slave, env=self.env)
         os.close(slave)
         out = b""
-        end = time.time() + 3
-        while time.time() < end:
-            if select.select([master], [], [], 0.05)[0]:
-                try:
-                    out += os.read(master, 65536)
-                except OSError:
-                    break
-        self.assertIn("broken".encode(), out)
+
+        def drain(wait):
+            nonlocal out
+            end = time.time() + wait
+            while time.time() < end:
+                if select.select([master], [], [], 0.05)[0]:
+                    try:
+                        out += os.read(master, 65536)
+                    except OSError:
+                        break
+        drain(2)
+        # The failure is said once on the plain terminal; Enter goes on.
+        self.assertIn("broken 열기 실패".encode(), out)
+        os.write(master, b"\r")
+        drain(2)
         self.assertIn("sh-".encode(), out)  # demo's shell is on screen
         os.write(master, b"\x02d")
         end = time.time() + 10

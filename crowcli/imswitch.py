@@ -7,8 +7,9 @@ afterwards. Everything here is best-effort: on other platforms, or when the
 Carbon APIs are unavailable, the functions do nothing.
 
 Off unless CROWCLI_IME_SWITCH=1: switching the system input source from
-another process while Terminal.app is mid-composition is the prime suspect
-for its heap-corruption crashes.
+another process crashes Terminal.app (seen even right after C-b, with no
+composition in progress). Without it, C-b then Ctrl+letter does the same as
+C-b letter: an input method passes Ctrl+letter straight through.
 """
 
 import ctypes
@@ -25,8 +26,7 @@ def _load():
     if _api is not None:
         return _api or None
     _api = False
-    if sys.platform != "darwin" or os.environ.get("CROWCLI_NO_IME_SWITCH") \
-            or os.environ.get("CROWCLI_IME_SWITCH") != "1":
+    if sys.platform != "darwin" or os.environ.get("CROWCLI_NO_IME_SWITCH"):
         return None
     try:
         carbon = ctypes.cdll.LoadLibrary(
@@ -107,7 +107,10 @@ def is_composing(source_id):
 
 
 def to_latin():
-    """Switch to ABC if an input method is active; return the ID to restore."""
+    """Switch to ABC if an input method is active; return the ID to restore.
+    Only with CROWCLI_IME_SWITCH=1 (see above)."""
+    if os.environ.get("CROWCLI_IME_SWITCH") != "1":
+        return None
     previous = current()
     if not is_composing(previous):
         return None
