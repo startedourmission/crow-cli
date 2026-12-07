@@ -672,7 +672,7 @@ def run_attach(name):
                 provider = current.get("meta", {}).get("provider")
                 if provider:
                     detail += "/" + provider
-                return " %s | %s " % (session["name"], detail)
+                return " %s · %s " % (session["name"], detail)
 
             def window_tabs(session=session, current=window):
                 return [(w["name"], w["id"] == current["id"])

@@ -13,6 +13,8 @@ import termios
 import time
 import unittest
 
+from crowcli import theme
+
 REPO = Path(__file__).resolve().parents[1]
 CROW = str(REPO / "crow")
 os.environ.setdefault("CROWCLI_NO_IME_SWITCH", "1")
@@ -542,9 +544,9 @@ class FailureDisplayTests(unittest.TestCase):
             row = screen.grid[5]
             return row[left_edge][1][0], row[right_edge][1][0]
 
-        cyan = ("p", 51)
-        self.assertEqual(colours("a"), (cyan, ("p", 240)))
-        self.assertEqual(colours("b"), (("p", 240), cyan))
+        accent = ("p", 98)
+        self.assertEqual(colours("a"), (accent, ("p", 245)))
+        self.assertEqual(colours("b"), (("p", 245), accent))
 
     def test_sidebar_shows_failure_in_red_with_notice(self):
         from crowcli.client import Client
@@ -561,14 +563,12 @@ class FailureDisplayTests(unittest.TestCase):
         out = client._sidebar_chunk()
         self.assertIn("연결 실패 (인증 오류)".encode(), out)
         self.assertIn("리버스 시작 실패".encode(), out)
-        self.assertIn(b"48;5;160", out)  # red background
+        self.assertIn(theme.besc(theme.ALERT), out)  # red background
         self.assertIn("✗".encode(), out)
         # A failed host is red text on the normal sidebar, not a red block.
-        host_row = re.search(rb"\x1b\[([\d;]*)m ?\xe2\x9c\x97 mac", out)
-        self.assertEqual(host_row.group(1), b"1;38;5;160;48;5;231")
-        state_row = re.search("\x1b\\[([\\d;]*)m   연결 실패 \\(인증".encode(),
+        state_row = re.search("\x1b\\[([\\d;]*)m   ✗ 연결 실패 \\(인증".encode(),
                               out)
-        self.assertEqual(state_row.group(1), b"38;5;160;48;5;231")
+        self.assertEqual(state_row.group(1), theme.ERR.encode())
 
 
 class HelpPopupTests(unittest.TestCase):
@@ -859,17 +859,18 @@ class SidebarKeyboardTests(unittest.TestCase):
         import re
         chunk = client._sidebar_chunk().decode()
         return [text.strip() for text in re.findall(
-            "\x1b\\[\\d+;1H\x1b\\[1;38;5;231;48;5;31m([^\x1b]*)", chunk)]
+            "\x1b\\[\\d+;1H" + re.escape(theme.esc(theme.SELECTED))
+            + "([^\x1b]*)", chunk)]
 
     def test_prefix_h_focuses_first_host_and_moves(self):
         client = self.make_client()
         self.press(client, b"\x02", b"h")
         self.assertTrue(client.sidebar_focus)
-        self.assertEqual(self.highlighted(client), ["● mac", "연결됨"])
+        self.assertEqual(self.highlighted(client), ["mac", "● 연결됨"])
         self.press(client, b"j", b"j")
         self.assertEqual(self.highlighted(client), ["+ 호스트 추가…"])
         self.press(client, b"\x1b[A")
-        self.assertEqual(self.highlighted(client)[0], "● 집")
+        self.assertEqual(self.highlighted(client)[0], "집")
         self.assertIn("Esc 나가기", client._bar_text()[1])
         self.press(client, b"\r")
         self.assertTrue(client.reverse_open)
@@ -902,7 +903,7 @@ class SidebarKeyboardTests(unittest.TestCase):
         self.assertEqual(result.arg, "work")
         # Korean IME keys map to the same commands.
         self.press(client, "ㅓ".encode(), "ㅓ".encode())
-        self.assertEqual(self.highlighted(client)[0], "● mac")
+        self.assertEqual(self.highlighted(client)[0], "mac")
 
     def test_new_session_item_uses_active_folder(self):
         client = self.make_client()
@@ -1724,7 +1725,7 @@ class WindowTabTests(unittest.TestCase):
                                                   ("build", False)])
         client._winsize = lambda: (100, 24)
         bar = client._bar_chunk()
-        self.assertIn(b"\x1b[0;1;48;5;45;38;5;16m 1:logs ", bar)  # current
+        self.assertIn(theme.besc(theme.SELECTED) + b" 1:logs ", bar)  # current
         self.assertIn(b" 0:main ", bar)
         tabs = [b for b in client._bar_buttons
                 if b[2] not in ("explorer", "sidebar", "new-window",
@@ -1932,3 +1933,15 @@ class KoreanPrefixTests(unittest.TestCase):
             client._input(b"\x1b[A", {})
             self.assertEqual(calls[-1], "KO")
 
+
+
+class ThemeTests(unittest.TestCase):
+    def test_colours_live_only_in_the_theme(self):
+        # One palette: a 256-colour code anywhere else would drift from it.
+        import re
+        root = Path(__file__).resolve().parents[1] / "crowcli"
+        for path in root.glob("*.py"):
+            if path.name in ("theme.py", "vt.py"):  # vt parses app colours
+                continue
+            found = re.findall(r"[34]8;5;\d+", path.read_text())
+            self.assertEqual(found, [], path.name)

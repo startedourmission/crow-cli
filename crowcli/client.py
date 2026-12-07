@@ -24,6 +24,7 @@ import tty
 
 from . import clipimage, daemon as daemon_mod, imswitch, outtrace, \
     registry as registry_mod
+from . import theme
 from .vt import DEFAULT_ATTR, Screen, char_width, sgr_for
 
 PREFIX = b"\x02"  # Ctrl-B, like tmux
@@ -758,14 +759,12 @@ class Client(object):
         content, divider, _pane_x = self._sidebar_span()
         _x, _y, _w, area_h = self._area()
         data = self._sidebar_data
-        fail_style = "1;38;5;255;48;5;160"  # white on red: unmissable
-        bg = "48;5;231"
-        # basic ANSI colours are tuned for dark backgrounds; these stay
-        # readable on the white sidebar
-        tone = {"32": "38;5;28", "31": "38;5;160", "33": "38;5;130",
-                "37": "38;5;242"}
-        plain = "38;5;238;" + bg
-        heading = "1;38;5;31;" + bg
+        fail_style = theme.ALERT
+        tone = {"32": theme.OK, "31": theme.ERR, "33": theme.WARN,
+                "37": theme.MUTED}
+        plain = theme.TEXT
+        heading = theme.MUTED
+        action_style = theme.ACCENT
         lines = []  # (text, style, action)
         notice = None
         if self.notice_provider:
@@ -787,52 +786,46 @@ class Client(object):
                 lines.append((" " + chunk, fail_style, None))
         lines.append(("", plain, None))
         lines.append((" 세션", heading, None))
-        status_color = {"연결됨": "32", "실행 중": "32", "브리지 끊김": "33",
-                        "재접속 대기": "33", "대기": "33"}
         for session in data.get("sessions", []):
-            marker = "▸" if session.get("current") else " "
-            label = "%s %s" % (marker, session["name"])
-            action = ("current-session", session["name"]) \
-                if session.get("current") else \
-                ("switch-session", session["name"])
-            lines.append((label, "1;38;5;16;" + bg if session.get("current")
-                           else plain, action))
+            current = session.get("current")
+            label = ("▌ " if current else "  ") + session["name"]
+            action = ("current-session", session["name"]) if current \
+                else ("switch-session", session["name"])
+            lines.append((label, theme.ACCENT_BOLD if current else plain,
+                          action))
             status = session.get("status", "")
             if status:
-                failed = "실패" in status or status in ("종료", "브리지 끊김")
-                style = fail_style if failed else \
-                    tone[status_color.get(status, "37")] + ";" + bg
+                failed = "실패" in status or "끊김" in status or \
+                    status == "종료"
+                style = theme.ERR if failed else \
+                    theme.STATE_TONE.get(status, theme.MUTED)
                 lines.append(("   ✗ " + status if failed
                               else "   ● " + status, style, action))
-        lines.append((" + 새 세션", "38;5;31;" + bg, ("new-session", None)))
+        lines.append(("  + 새 세션", action_style, ("new-session", None)))
         lines.append(("", plain, None))
         lines.append((" 호스트 · 리버스", heading, None))
         for host in data.get("hosts", []):
             state, color = self._host_state(host)
             failed = state.startswith("연결 실패")
-            style = tone["31"] + ";" + bg if failed \
-                else tone.get(color, color) + ";" + bg
-            lines.append((" ✗ " + host.get("name", "?") if failed
-                          else " ● " + host.get("name", "?"),
-                          "1;" + style if failed else style,
+            style = theme.ERR if failed else tone.get(color, theme.MUTED)
+            lines.append(("  " + host.get("name", "?"), plain,
                           ("reverse-host", host)))
-            lines.append(("   " + state, style, ("reverse-host", host)))
+            lines.append((("   ✗ " if failed else "   ● ") + state, style,
+                          ("reverse-host", host)))
         if not data.get("hosts"):
-            lines.append((" (없음 — 아래에서 추가)",
-                          "38;5;245;" + bg, None))
-        lines.append((" + 호스트 추가…", "38;5;31;" + bg,
-                      ("add-host", None)))
+            lines.append(("  (없음)", theme.MUTED, None))
+        lines.append(("  + 호스트 추가…", action_style, ("add-host", None)))
         lines.append(("", plain, None))
         lines.append((" SSH 키", heading, None))
         keys = data.get("keys", [])
         for key in keys[:5]:
-            lines.append((" ◆ " + key["name"], plain, ("key", key)))
+            lines.append(("  " + key["name"], plain, ("key", key)))
         if len(keys) > 5:
-            lines.append(("   … 외 %d개" % (len(keys) - 5),
-                          "38;5;245;" + bg, ("keys", None)))
-        lines.append((" + 새 키 만들기…", "38;5;31;" + bg,
+            lines.append(("  … 외 %d개" % (len(keys) - 5), theme.MUTED,
+                          ("keys", None)))
+        lines.append(("  + 새 키 만들기…", action_style,
                       ("key-generate", None)))
-        lines.append((" ⋯ 키 목록·관리", "38;5;31;" + bg, ("keys", None)))
+        lines.append(("  ⋯ 키 목록·관리", action_style, ("keys", None)))
         items = []
         for _text, _style, action in lines:
             if action and (not items or self._action_key(items[-1])
@@ -855,11 +848,11 @@ class Client(object):
                 else ("", plain, None)
             if picked is not None and action and \
                     self._action_key(action) == picked:
-                style = "1;38;5;231;48;5;31"
+                style = theme.SELECTED
             fitted, _used = self._fit(text, content)
             out.append(("\x1b[%d;1H\x1b[%sm" % (row + 1, style)).encode()
                        + fitted.encode()
-                       + b"\x1b[38;5;250m" + "│".encode() + b"\x1b[0m")
+                       + theme.besc(theme.LINE) + "│".encode() + b"\x1b[0m")
             if action:
                 self._sidebar_rows.append((row, action))
         return b"".join(out)
@@ -1022,13 +1015,13 @@ class Client(object):
     # -- status bar -----------------------------------------------------------
     FILES_LABEL = " Files "
     HOSTS_LABEL = " Hosts "
-    BUTTON_STYLE = b"\x1b[0;1;48;5;32;38;5;255m"
-    BUTTON_ON_STYLE = b"\x1b[0;1;48;5;31;38;5;231m"
+    BUTTON_STYLE = theme.besc(theme.ACCENT)
+    BUTTON_ON_STYLE = theme.besc(theme.SELECTED)
 
-    BAR_STYLE = b"\x1b[0;48;5;24;38;5;255m"
-    TAB_STYLE = b"\x1b[0;48;5;24;38;5;250m"
-    TAB_CURRENT_STYLE = b"\x1b[0;1;48;5;45;38;5;16m"
-    SESSION_STYLE = b"\x1b[0;48;5;238;38;5;255m"
+    BAR_STYLE = theme.besc(theme.MUTED)
+    TAB_STYLE = theme.besc(theme.MUTED)
+    TAB_CURRENT_STYLE = theme.besc(theme.SELECTED)
+    SESSION_STYLE = theme.besc(theme.ACCENT_BOLD)
 
     def _bar_text(self, width=None):
         """Left (session) and right (clock / hints) halves of the bar."""
@@ -1038,7 +1031,7 @@ class Client(object):
             left = " crow-cli | %s " % self._session_name
         if self._paste_msg and time.time() < self._paste_msg[1]:
             left = " %s " % self._paste_msg[0]
-        right = " %s | C-b d detach | C-b ? help " % time.strftime("%H:%M")
+        right = " %s · C-b d detach · C-b ? help " % time.strftime("%H:%M")
         if self.sidebar_focus and not self.reverse_open and self.form is None:
             right = " ↑↓ 이동 · Enter 열기 · a 추가 · e 수정 · d 삭제 · " \
                 "s SSH · Esc 나가기 "
@@ -1231,8 +1224,8 @@ class Client(object):
         area_x, area_y, area_w, area_h = self._area()
         out = []
         for pane_id, (x, y, w, h) in rects.items():
-            style = b"\x1b[1;38;5;51m" if pane_id == self.active_id \
-                else b"\x1b[38;5;240m"
+            style = theme.besc(theme.ACCENT) if pane_id == self.active_id \
+                else theme.besc(theme.LINE)
             left, right = x > area_x, x + w < area_x + area_w
             top, bottom = y > area_y, y + h < area_y + area_h
             # Box-drawing glyphs only: Terminal.app draws block elements
@@ -1247,10 +1240,10 @@ class Client(object):
                 cells += [(col, y - 1, "─") for col in range(x, x + w)]
             if bottom:
                 cells += [(col, y + h, "─") for col in range(x, x + w)]
-            for has, cx, cy, char in ((left and top, x - 1, y - 1, "┌"),
-                                      (right and top, x + w, y - 1, "┐"),
-                                      (left and bottom, x - 1, y + h, "└"),
-                                      (right and bottom, x + w, y + h, "┘")):
+            for has, cx, cy, char in ((left and top, x - 1, y - 1, "╭"),
+                                      (right and top, x + w, y - 1, "╮"),
+                                      (left and bottom, x - 1, y + h, "╰"),
+                                      (right and bottom, x + w, y + h, "╯")):
                 if has:
                     cells.append((cx, cy, char))
             for cx, cy, char in cells:
@@ -2410,8 +2403,8 @@ class Client(object):
         inner = width - 2
         out = []
         col = self._area()[0] + 1
-        bg = b"\x1b[0;48;5;231m"
-        edge = bg + b"\x1b[38;5;250m"
+        bg = theme.besc(theme.TEXT)
+        edge = bg + theme.besc(theme.LINE)
         keys = self.reverse_stage in self.KEY_STAGES
         title = " SSH 키 " if keys else " 호스트 " \
             if self.reverse_stage in ("menu", "host-delete") \
@@ -2419,10 +2412,10 @@ class Client(object):
             else " 리버스 에이전트 "
         back = self._reverse_back_label()
         fill = max(0, inner - self._width(title) - self._width(back))
-        out.append(("\x1b[1;%dH" % col).encode() + edge + "┌".encode()
-                   + bg + b"\x1b[1;38;5;31m" + title.encode() + edge
-                   + ("─" * fill).encode() + bg + b"\x1b[38;5;31m"
-                   + back.encode() + edge + "┐".encode() + b"\x1b[0m")
+        out.append(("\x1b[1;%dH" % col).encode() + edge + "╭".encode()
+                   + bg + theme.besc(theme.ACCENT_BOLD) + title.encode() + edge
+                   + ("─" * fill).encode() + bg + theme.besc(theme.ACCENT)
+                   + back.encode() + edge + "╮".encode() + b"\x1b[0m")
         self._reverse_back_hit = (col + 1 + inner - self._width(back),
                                   col + 1 + inner)
         key_name = (self._pending_key or {}).get("name", "")
@@ -2451,7 +2444,7 @@ class Client(object):
                 (self._pending_host or {}).get("name", "호스트")
             subtitle = " %s에서 실행할 에이전트" % target
         out.append(("\x1b[2;%dH" % col).encode() + edge + "│".encode()
-                   + bg + b"\x1b[38;5;242m"
+                   + bg + theme.besc(theme.MUTED)
                    + self._pad(subtitle, inner).encode()
                    + edge + "│".encode() + b"\x1b[0m")
         rows = self._reverse_rows()
@@ -2468,8 +2461,8 @@ class Client(object):
             else:
                 label, selected = "", False
             info = index < len(rows) and rows[index]["kind"] == "info"
-            style = b"\x1b[0;1;48;5;195;38;5;16m" if selected else \
-                bg + (b"\x1b[38;5;245m" if info else b"\x1b[38;5;238m")
+            style = theme.besc(theme.SELECTED) if selected else \
+                bg + (theme.besc(theme.MUTED) if info else theme.besc(theme.TEXT))
             prefix = "▸" if selected else " "
             out.append(("\x1b[%d;%dH" % (row + 3, col)).encode() + edge
                        + "│".encode() + style
@@ -2479,9 +2472,9 @@ class Client(object):
             else " Enter 선택 · q 뒤로 " if keys \
             else " Enter 시작 · Tab 대상 변경 · q 닫기 "
         out.append(("\x1b[%d;%dH" % (area_h, col)).encode() + edge
-                   + "└".encode() + bg + b"\x1b[38;5;242m" + hint.encode()
+                   + "╰".encode() + bg + theme.besc(theme.MUTED) + hint.encode()
                    + edge + ("─" * max(0, inner - self._width(hint))
-                             + "┘").encode() + b"\x1b[0m")
+                             + "╯").encode() + b"\x1b[0m")
         return b"".join(out)
 
     # -- file explorer ------------------------------------------------------
@@ -2627,7 +2620,7 @@ class Client(object):
         columns = 2 if inner >= col_w * 2 + 2 else 1
         per_col = -(-len(HELP_KEYS) // columns)
         rows = [("", None),
-                ("  Ctrl-B 를 누른 다음:", "38;5;250")]
+                ("  Ctrl-B 를 누른 다음:", theme.TEXT)]
         rows.append(("", None))
         for i in range(per_col):
             parts = []
@@ -2640,17 +2633,17 @@ class Client(object):
             rows.append((parts, "keys"))
         rows.append(("", None))
         rows.append(("  마우스: pane 우클릭 = 분할·확대·닫기·이름 메뉴 · "
-                     "경계선 드래그 = 크기 조절", "38;5;245"))
+                     "경계선 드래그 = 크기 조절", theme.MUTED))
         rows.append(("  pane 드래그 = 글자 선택·복사 (더블클릭 단어 · 세 번 줄)",
-                     "38;5;245"))
+                     theme.MUTED))
         rows.append(("  하단 탭 클릭 = 윈도우 전환 · + = 새 윈도우 · "
-                     "detach / help 도 클릭", "38;5;245"))
+                     "detach / help 도 클릭", theme.MUTED))
         rows.append(("  왼쪽 탭: 세션·호스트 클릭 = 이동 · 세션 우클릭 = "
-                     "이름 바꾸기·삭제", "38;5;245"))
+                     "이름 바꾸기·삭제", theme.MUTED))
         rows.append(("  Ctrl-V: 클립보드 이미지를 원격 pane에 경로로 첨부",
-                     "38;5;245"))
+                     theme.MUTED))
         rows.append(("  사이드바 SSH 키: 생성·공개키 복사·서버 설치·이름 변경·삭제",
-                     "38;5;245"))
+                     theme.MUTED))
         return rows
 
     def _help_chunk(self):
@@ -2668,15 +2661,15 @@ class Client(object):
         inner = width - 2
         left = max(0, (cols - width) // 2)
         top = max(0, (rows - 1 - height) // 2)
-        box = "\x1b[0;48;5;235;38;5;51m"
-        body = "\x1b[0;48;5;235;38;5;252m"
+        box = theme.esc(theme.LINE)
+        body = theme.esc(theme.TEXT)
         out = []
 
         def put(row, text):
             out.append("\x1b[%d;%dH" % (top + row + 1, left + 1) + text)
 
         title = " crow-cli 단축키 "
-        put(0, box + "╭" + self._pad("─" + title, inner, "─") + "╮")
+        put(0, self._titled_edge(box, title, inner, lead="─"))
         if t >= 1.0:
             visible = lines[:height - 3]
             self._help_full = True
@@ -2687,12 +2680,12 @@ class Client(object):
                 text = ""
                 used = 0
                 for key, desc in content:
-                    text += ("\x1b[1;48;5;235;38;5;51m" + key
+                    text += (theme.esc(theme.ACCENT_BOLD) + key
                              + body + desc)
                     used += self._width(key) + self._width(desc)
                 text += " " * max(0, inner - used)
             else:
-                text = ("\x1b[0;48;5;235;%sm" % style if style else body) \
+                text = (theme.esc(style) if style else body) \
                     + self._pad(content, inner)
             put(i + 1, box + "│" + text + box + "│")
         hint = "아무 키나 누르면 닫힘 "
@@ -2701,15 +2694,7 @@ class Client(object):
             hint = ""
         dashes = "─" * (inner - self._width(hint) - (1 if hint else 0))
         put(height - 1, box + "╰" + dashes + (" " if hint else "")
-            + "\x1b[38;5;245m" + hint + box + "╯")
-        shadow = "\x1b[0;48;5;238m"
-        for row in range(1, height):
-            if left + width < cols:
-                out.append("\x1b[%d;%dH" % (top + row + 1, left + width + 1)
-                           + shadow + " ")
-        if top + height < rows - 1:
-            out.append("\x1b[%d;%dH" % (top + height + 1, left + 2) + shadow
-                       + " " * max(0, min(width, cols - left - 1)))
+            + theme.esc(theme.MUTED) + hint + box + "╯")
         return ("".join(out) + "\x1b[0m").encode(errors="replace")
 
     # -- host add form ----------------------------------------------------------
@@ -2898,10 +2883,8 @@ class Client(object):
             row = top + len(lines) + 2
             col = left + 4 + label_w  # 0-based column of the input box
             form["hits"].append((row, col + 1, col + 1 + field_w, name))
-            base = "\x1b[0;48;5;%d;38;5;%dm" % ((238, 255) if on
-                                               else (237, 250))
-            text_style = "\x1b[0;48;5;%d;38;5;242m" % (238 if on else 237) \
-                if empty else base
+            base = theme.esc(theme.FIELD if on else theme.FIELD_IDLE)
+            text_style = theme.esc(theme.FIELD_HINT) if empty else base
             limit = field_w - 2
             if name in form["caret"]:
                 value = form[name]
@@ -2918,7 +2901,7 @@ class Client(object):
             while self._width(shown) > limit and len(shown) > 1:
                 shown = shown[:-1]
             lines.append(body + "  "
-                         + ("\x1b[1;48;5;235;38;5;51m" if on else body)
+                         + (theme.esc(theme.ACCENT_BOLD) if on else body)
                          + self._pad(label, label_w) + text_style + " "
                          + self._pad(shown, field_w - 1) + body
                          + " " * (inner - 2 - label_w - field_w))
@@ -2943,7 +2926,7 @@ class Client(object):
         plain("  키 파일: %s" % key_path if key_path else
               "  키 파일: ~/.ssh/id_* 중 ssh가 고름", dim)
         if form["error"]:
-            plain("  " + form["error"], "\x1b[0;48;5;235;38;5;203m")
+            plain("  " + form["error"], theme.esc(theme.ERR))
         else:
             plain("")
         plain("")
@@ -2951,8 +2934,8 @@ class Client(object):
         col = left + 1 + max(1, (inner - 24) // 2)  # 0-based
         text = body + " " * (col - left - 1)
         for name, label in (("save", "  저장  "), ("cancel", "  취소  ")):
-            style = "\x1b[0;1;48;5;45;38;5;16m" if focus == name else \
-                "\x1b[0;48;5;244;38;5;231m"
+            style = theme.esc(theme.SELECTED) if focus == name else \
+                theme.esc(theme.BOLD)
             form["hits"].append((row, col, col + 2 + self._width(label),
                                  name))
             text += style + label + body + "    "
@@ -2993,9 +2976,9 @@ class Client(object):
         inner = width - 2
         left = max(0, (cols - width) // 2)
         top = max(0, (rows - 1 - height) // 2)
-        box = "\x1b[0;48;5;235;38;5;51m"
-        body = "\x1b[0;48;5;235;38;5;252m"
-        dim = "\x1b[0;48;5;235;38;5;245m"
+        box = theme.esc(theme.LINE)
+        body = theme.esc(theme.TEXT)
+        dim = theme.esc(theme.MUTED)
         out = []
         form["hits"] = []
         form["cursor"] = None
@@ -3003,7 +2986,7 @@ class Client(object):
         def put(row, text):
             out.append("\x1b[%d;%dH" % (top + row + 1, left + 1) + text)
 
-        put(0, box + "╭" + self._pad(title, inner, "─") + "╮")
+        put(0, self._titled_edge(box, title, inner))
         blank = body + " " * inner
         lines = [blank] * (height - 2)
         if t >= 1.0:
@@ -3015,7 +2998,7 @@ class Client(object):
             hint = ""
         dashes = "─" * (inner - self._width(hint) - (1 if hint else 0))
         put(height - 1, box + "╰" + dashes + (" " if hint else "")
-            + "\x1b[38;5;245m" + hint + box + "╯")
+            + theme.esc(theme.MUTED) + hint + box + "╯")
         form["box"] = (top + 1, left + 1, top + height, left + width)
         if hint and t >= 1.0:
             start = left + 3 + len(dashes)  # 1-based column of the hint
@@ -3023,14 +3006,6 @@ class Client(object):
                 x0 = start + self._width(hint[:hint.index(word)])
                 form["hits"].append((top + height, x0,
                                      x0 + self._width(word), name))
-        shadow = "\x1b[0;48;5;238m"
-        for row in range(1, height):
-            if left + width < cols:
-                out.append("\x1b[%d;%dH" % (top + row + 1, left + width + 1)
-                           + shadow + " ")
-        if top + height < rows - 1:
-            out.append("\x1b[%d;%dH" % (top + height + 1, left + 2) + shadow
-                       + " " * max(0, min(width, cols - left - 1)))
         return ("".join(out) + "\x1b[0m").encode(errors="replace")
 
     # -- context menu -----------------------------------------------------------
@@ -3113,6 +3088,14 @@ class Client(object):
             return self._menu_activate(menu["sel"])
         return None
 
+    def _titled_edge(self, box, title, inner, lead=""):
+        """A popup's top edge with its title in the accent colour."""
+        if self._width(lead + title) > inner:
+            title = self._pad(title, max(0, inner - self._width(lead)))
+        fill = "─" * max(0, inner - self._width(lead + title))
+        return (box + "╭" + lead + theme.esc(theme.ACCENT_BOLD) + title
+                + box + fill + "╮")
+
     def _menu_chunk(self):
         menu = self.menu
         cols, rows = self._winsize()
@@ -3124,29 +3107,29 @@ class Client(object):
         width, height = inner + 2, len(labels) + 2
         left = max(0, min(menu["x"] - 1, cols - width))  # 0-based
         top = max(0, min(menu["y"] - 1, rows - 1 - height))
-        box = "\x1b[0;48;5;235;38;5;51m"
-        body = "\x1b[0;48;5;235;38;5;252m"
+        box = theme.esc(theme.LINE)
+        body = theme.esc(theme.TEXT)
         out = []
         menu["hits"] = []
 
         def put(row, text):
             out.append("\x1b[%d;%dH" % (top + row + 1, left + 1) + text)
 
-        put(0, box + "╭" + self._pad("─" + title if title else "", inner,
-                                     "─") + "╮")
+        put(0, self._titled_edge(box, title, inner,
+                                 lead="─" if title else ""))
         for i, item in enumerate(menu["items"]):
             if item.get("sep"):
                 put(i + 1, box + "├" + "─" * inner + "┤")
                 continue
             on = i == menu["sel"]
             if on:
-                style = "\x1b[0;1;48;5;24;38;5;231m"
+                style = theme.esc(theme.SELECTED)
             elif item.get("info"):
-                style = "\x1b[0;48;5;235;38;5;117m"
+                style = theme.esc(theme.ACCENT)
             elif not item.get("do"):
-                style = "\x1b[0;48;5;235;38;5;242m"
+                style = theme.esc(theme.MUTED)
             elif item.get("danger"):
-                style = "\x1b[0;48;5;235;38;5;203m"
+                style = theme.esc(theme.ERR)
             else:
                 style = body
             put(i + 1, box + "│" + style
@@ -3378,7 +3361,7 @@ class Client(object):
             inner - label_w - 6, form["label"], label_w, body, inner))
         lines.append(body + " " * inner)
         if form["error"]:
-            lines.append("\x1b[0;48;5;235;38;5;203m"
+            lines.append(theme.esc(theme.ERR)
                          + self._pad("  " + form["error"], inner))
         else:
             lines.append(dim + self._pad("  " + form["note"], inner))
@@ -3396,7 +3379,7 @@ class Client(object):
         for name, label in buttons:
             form["hits"].append((row, col, col + 2 + self._width(label),
                                  name))
-            text += "\x1b[0;48;5;244;38;5;231m" + label + body + "    "
+            text += theme.esc(theme.BOLD) + label + body + "    "
             col += self._width(label) + 4
         return text + " " * max(0, inner - (col - left - 1))
 
@@ -3656,8 +3639,8 @@ class Client(object):
             start += 1
         form["view"][field] = (col + 1, start)
         form["cursor"] = (row, col + 1 + self._width(value[start:caret]))
-        return (body + "  " + "\x1b[1;48;5;235;38;5;51m"
-                + self._pad(label, label_w) + "\x1b[0;48;5;238;38;5;255m "
+        return (body + "  " + theme.esc(theme.ACCENT_BOLD)
+                + self._pad(label, label_w) + theme.esc(theme.FIELD) + " "
                 + self._pad(value[start:], width - 1) + body
                 + " " * max(0, inner - 2 - label_w - width))
 
@@ -3702,7 +3685,7 @@ class Client(object):
             label = "… 외 %d개" % (len(names) - index) if more \
                 else names[index] + "/"
             on = index == sel and not more
-            style = "\x1b[0;1;48;5;24;38;5;231m" if on else body
+            style = theme.esc(theme.SELECTED) if on else body
             if not more:
                 form["hits"].append((row(), left + 4,
                                      left + 2 + inner - 2, ("pick", index)))
@@ -3711,7 +3694,7 @@ class Client(object):
                                      inner - 4) + body + "  ")
         plain("")
         if form["error"]:
-            plain("  " + form["error"], "\x1b[0;48;5;235;38;5;203m")
+            plain("  " + form["error"], theme.esc(theme.ERR))
         else:
             plain("  이 폴더에서 에이전트를 새 대화로 다시 시작해요", dim)
         plain("")
@@ -3739,15 +3722,15 @@ class Client(object):
                 kept = char + kept
                 used += w
             title = " Files: …" + kept
-        bg = b"\x1b[0;48;5;231m"
-        edge = bg + b"\x1b[38;5;250m"
-        title_style = b"\x1b[1;38;5;31m" if self.explorer_focus \
-            else b"\x1b[38;5;245m"
-        out.append(("\x1b[1;%dH" % col).encode() + edge + "┌".encode()
+        bg = theme.besc(theme.TEXT)
+        edge = bg + theme.besc(theme.LINE)
+        title_style = theme.besc(theme.ACCENT_BOLD) if self.explorer_focus \
+            else theme.besc(theme.MUTED)
+        out.append(("\x1b[1;%dH" % col).encode() + edge + "╭".encode()
                    + bg + title_style + title.encode() + edge
                    + ("─" * max(0, room - self._width(title))).encode()
-                   + bg + b"\x1b[38;5;31m" + refresh.encode() + edge
-                   + "┐".encode() + b"\x1b[0m")
+                   + bg + theme.besc(theme.ACCENT) + refresh.encode() + edge
+                   + "╮".encode() + b"\x1b[0m")
         self._explorer_refresh_hit = (col + 1 + room, col + 1 + inner)
         visible = max(1, height - 2)
         if self.explorer_sel < self.explorer_scroll:
@@ -3762,15 +3745,15 @@ class Client(object):
                 selected = index == self.explorer_sel
             else:
                 label, selected = "", False
-            selected_style = b"\x1b[0;1;48;5;195;38;5;16m" \
-                if self.explorer_focus else b"\x1b[0;48;5;254;38;5;238m"
-            style = selected_style if selected else bg + b"\x1b[38;5;238m"
+            selected_style = theme.besc(theme.SELECTED) \
+                if self.explorer_focus else theme.besc(theme.ACCENT_BOLD)
+            style = selected_style if selected else bg + theme.besc(theme.TEXT)
             out.append(("\x1b[%d;%dH" % (row + 2, col)).encode() + edge
                        + "│".encode() + style
                        + self._pad(label, inner).encode()
                        + edge + "│".encode() + b"\x1b[0m")
         out.append(("\x1b[%d;%dH" % (height, col)).encode() + edge
-                   + ("└" + ("─" * inner) + "┘").encode() + b"\x1b[0m")
+                   + ("╰" + ("─" * inner) + "╯").encode() + b"\x1b[0m")
         gap = ("\x1b[%%d;%dH " % (width + 1)).encode()  # pane-side margin
         out += [gap % (row + 1) for row in range(height)]
         return b"".join(out)

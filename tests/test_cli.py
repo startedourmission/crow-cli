@@ -12,6 +12,8 @@ import termios
 import time
 import unittest
 
+from crowcli import theme
+
 REPO = Path(__file__).resolve().parents[1]
 os.environ.setdefault("CROWCLI_NO_IME_SWITCH", "1")
 CROW = str(REPO / "crow")
@@ -119,8 +121,8 @@ class CliTests(unittest.TestCase):
         # The bar paints the real last row (24) and names the session,
         # while the child PTY is one row shorter (23).
         self.assertIn(b"\x1b[24;1H", out)
-        self.assertIn(b" demo | ", out)
-        self.assertIn(b"\x1b[0;1;48;5;45;38;5;16m 0:win0 ", out)  # tab
+        self.assertIn(" demo · ".encode(), out)
+        self.assertIn(theme.besc(theme.SELECTED) + b" 0:win0 ", out)  # tab
         self.assertIn(b"C-b d detach", out)
         self.assertIn(b"__SIZE__23 52", out)  # 80 - sidebar(27) - divider
         # The left sidebar is always drawn with sessions + hosts.
