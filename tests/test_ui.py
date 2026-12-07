@@ -452,7 +452,7 @@ class UiTests(unittest.TestCase):
             (b"\x02d", 1.0),
         ])
         self.assertIn(" Files ".encode(), out)
-        self.assertIn(b"Files:", out)
+        self.assertIn("↻".encode(), out)  # the Files panel's header
         self.assertIn(b"note.txt", out)
         self.assertTrue(self.editor_marker.exists(),
                         "file was not opened in the editor pane")
@@ -501,7 +501,7 @@ class UiTests(unittest.TestCase):
             (b"q", 0.8),
             (b"\x02d", 1.0),
         ])
-        self.assertIn(b"Files:", out)
+        self.assertIn("↻".encode(), out)  # the Files panel's header
         self.assertIn(b"sub/", out)
 
 
@@ -1249,6 +1249,8 @@ class MouseMenuTests(unittest.TestCase):
                        if isinstance(b[2], str))  # the bar is the top row
         buttons.update((b[2], (b, 1)) for b in self.client._tab_buttons
                        if isinstance(b[2], str))  # + sits with the tabs
+        last = self.client._winsize()[1]  # detach / help: closing rule
+        buttons.update((b[2], (b, last)) for b in self.client._foot_buttons)
 
         def click(name):
             (x0, _x1, _name), row = buttons[name]
@@ -1738,12 +1740,13 @@ class WindowTabTests(unittest.TestCase):
         tabs = [b for b in client._tab_buttons if b[2] != "new-window"]
         self.assertEqual([b[2] for b in tabs],
                          [("window", 0), ("window", 1), ("window", 2)])
-        # One row: Hosts/Files, the session, │, the tabs; hints at the end.
-        session_end = len(" Hosts │ Files │ demo | shell ")
-        self.assertEqual(tabs[0][0], session_end + 2)  # after the │
-        self.assertIn(client.SESSION_STYLE + b" demo | shell ", bar)
-        self.assertIn(b"C-b ? help \x1b[0m\x1b[2;1H", bar)  # then the rule
+        # Hosts │ Files on the left; the tabs start over the panes, their
+        # │ on the panel's edge. Session and hints sit in the closing rule.
+        self.assertEqual(tabs[0][0], client._area()[0] + 1)
         self.assertIn(theme.besc(theme.LINE) + "─".encode() * 10, bar)
+        self.assertIn(b"\x1b[24;1H", bar)  # the closing rule
+        self.assertIn(client.SESSION_STYLE + b" demo | shell ", bar)
+        self.assertIn(b"C-b ? help " + theme.besc(theme.LINE), bar)
         x = tabs[2][0] + 1
         click = ("\x1b[<0;%d;1M\x1b[<0;%d;1m" % (x, x)).encode()
         result = client._input(click, {})
@@ -1844,7 +1847,8 @@ class PanelWidthTests(unittest.TestCase):
         client.explorer_path = "/tmp/" + "아주긴폴더이름" * 6
         chunk = client._explorer_chunk()
         self.assertEqual(self._display_width(chunk), (width + 1) * area_h)
-        self.assertIn("Files: …".encode(), chunk)  # label survives a cut
+        self.assertIn(" …".encode(), chunk)  # the path keeps its tail
+        self.assertIn("↻".encode(), chunk)  # and the refresh button
 
     def test_explorer_and_sidebar_never_show_together(self):
         from crowcli.client import Client

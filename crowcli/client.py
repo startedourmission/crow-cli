@@ -353,6 +353,7 @@ class Client(object):
         self.explorer_scroll = 0
         self._bar_buttons = []
         self._tab_buttons = []
+        self._foot_buttons = []  # detach / help in the closing rule
         self._last_click = (0.0, None)
         self._resize = False
         self._session_name = ""
@@ -384,10 +385,7 @@ class Client(object):
         The file explorer and the sidebar share the left column: while
         the explorer is open it takes the sidebar's place."""
         cols, _ = self._winsize()
-        if self.explorer_open:  # docked beside the panes, never over them
-            width = min(40, max(20, cols // 3))
-            return width, width, width + 1
-        if not Client.sidebar_open:
+        if not (self.explorer_open or Client.sidebar_open):
             return 0, 0, 0
         content = 27 if cols >= 80 else max(16, cols // 3)
         return content, content, content + 1
@@ -1135,22 +1133,13 @@ class Client(object):
         return self._top_bar() + self._rule_chunk()
 
     def _top_bar(self):
-        """[Hosts][Files] session │ window tabs + ……… clock · keys."""
+        """Hosts │ Files │ window tabs +"""
         cols, _rows = self._winsize()
         hosts_open = Client.sidebar_open and not self.explorer_open
         # Same shape as the window tabs: equal padding, │ between, and
         # only the open one is a chip.
         hosts, files = self.HOSTS_LABEL, self.FILES_LABEL
-        left, right = self._bar_text(cols)
-        tabs = self._window_tabs()
-        need = sum(self._width(label) + 1 for label, _ in tabs) + 4
-        fixed = self._width(hosts + files + left) + 2
-        if fixed + need + self._width(right) > cols:
-            right = " %s " % time.strftime("%H:%M")
-        if fixed + need + self._width(right) > cols:
-            right = ""
-        if self._width(left) > max(0, cols - self._width(hosts + files)):
-            left = self._pad(left, max(0, cols - self._width(hosts + files)))
+        tabs = self._window_tabs()  # session and hints: the closing rule
 
         body, col = [], 1  # col: 1-based column of the next cell
         bar = []
@@ -1169,10 +1158,14 @@ class Client(object):
         put(theme.LINE, "│")
         put(theme.SELECTED if self.explorer_open else theme.TEXT, files,
             "explorer")
-        put(theme.LINE, "│")
-        put(theme.ACCENT_BOLD, left)
         tab_hits = []
-        limit = cols - self._width(right)
+        limit = cols
+        # The tabs sit over the panes: their │ shares the column of the
+        # left panel's edge, so that line runs up into the bar.
+        edge = self._area()[0]  # 1-based column of the panel's edge
+        if tabs and col <= edge <= limit:
+            body.append(theme.besc(theme.TEXT) + b" " * (edge - col))
+            col = edge
         if tabs and col + 1 <= limit:
             put(theme.LINE, "│")
         for index, (label, current) in enumerate(tabs):
@@ -1186,16 +1179,7 @@ class Client(object):
         if self.windows_provider and col + 3 <= limit + 1:
             tab_hits.append((col, col + 3, "new-window"))
             put(theme.ACCENT, " + ")
-        body.append(theme.besc(theme.MUTED)
-                    + b" " * max(0, cols - col + 1 - self._width(right)))
-        if right and col + self._width(right) - 1 <= cols:
-            start = cols - self._width(right) + 1
-            body.append(right.encode(errors="replace"))
-            for word, action in (("C-b d detach", "detach"),
-                                 ("C-b ? help", "help")):
-                if word in right:
-                    x0 = start + self._width(right[:right.index(word)])
-                    bar.append((x0, x0 + self._width(word), action))
+        body.append(theme.besc(theme.MUTED) + b" " * max(0, cols - col + 1))
         self._bar_buttons = bar
         self._tab_buttons = tab_hits
         return b"\x1b[1;1H" + b"".join(body) + b"\x1b[0m"
@@ -1206,8 +1190,8 @@ class Client(object):
         panes) meets them with ┬ / ┴, so no line ends in mid-air."""
         cols, rows = self._winsize()
         top, bottom = ["─"] * cols, ["─"] * cols
-        if Client.sidebar_open and not self.explorer_open:
-            divider = self._sidebar_span()[1]
+        content, divider, _pane_x = self._sidebar_span()
+        if content:  # the Hosts or Files panel's divider
             if 0 <= divider < cols:
                 top[divider], bottom[divider] = "┬", "┴"
         try:
@@ -1226,9 +1210,40 @@ class Client(object):
                 if y + h == area_y + area_h:
                     bottom[edge] = "┴"
         line = theme.besc(theme.LINE)
+        # The closing rule carries where you are at its start and the
+        # clock and key hints near its end.
+        where, hints = self._bar_text(cols)
+        where = where.strip()
+        where = " %s " % where if where else ""
+        foot = []
+        if self._width(where) + self._width(hints) + 3 > cols:
+            hints = ""
+        if self._width(where) + 2 > cols:
+            where = self._pad(where, max(0, cols - 2)) if cols > 2 else ""
+        lead = 1 + self._width(where)  # ─ then the session
+        if where:
+            bottom = bottom[:1] + [""] * self._width(where) + bottom[lead:]
+
+        if hints:
+            start = cols - self._width(hints) - 1  # 0-based, one ─ after
+            tail = (theme.besc(theme.MUTED) + hints.encode(errors="replace")
+                    + line + "─".encode())
+            for word, action in (("C-b d detach", "detach"),
+                                 ("C-b ? help", "help")):
+                if word in hints:
+                    x0 = start + 1 + self._width(hints[:hints.index(word)])
+                    foot.append((x0, x0 + self._width(word), action))
+            body = bottom[:start]
+        else:
+            body, tail = bottom, b""
+        bottom_bytes = (body[0].encode() + theme.besc(theme.ACCENT_BOLD)
+                        + where.encode(errors="replace") + line
+                        + "".join(body[lead:]).encode() + tail) \
+            if where and body else "".join(body).encode() + tail
+        self._foot_buttons = foot
         return (b"\x1b[2;1H" + line + "".join(top).encode()
                 + ("\x1b[%d;1H" % rows).encode() + line
-                + "".join(bottom).encode() + b"\x1b[0m")
+                + bottom_bytes + b"\x1b[0m")
 
     def _cursor_chunk(self, rects):
         """Outer modes + real cursor position follow the active pane."""
@@ -1900,8 +1915,9 @@ class Client(object):
             self._focus_dirty = True
             return
         _, rows = self._winsize()
-        if gy <= self.TOP:  # the bar (and the rule under it)
-            hits = self._bar_buttons + self._tab_buttons
+        if gy <= self.TOP or gy >= rows:  # the bar / the closing rule
+            hits = self._bar_buttons + self._tab_buttons if gy <= self.TOP \
+                else self._foot_buttons
             if final == b"M" and button & ~24 == 2:
                 for x0, x1, action in hits:
                     if x0 <= gx < x1 and action[0] == "window":
@@ -3773,37 +3789,32 @@ class Client(object):
         return lines
 
     def _explorer_chunk(self):
+        """Drawn exactly like the Hosts sidebar it replaces: same width,
+        no box, one row per entry, the same divider line on the right."""
         _x, _y, _w, area_h = self._area()
-        width = self._sidebar_span()[0]
-        height = area_h
-        inner = width - 2
-        out = []
-        col = 1
-        refresh = " ↻ "
-        room = inner - self._width(refresh)
-        title = " Files: " + (self.explorer_path or "")
+        content = self._sidebar_span()[0]
+        top = self.TOP
+        refresh = "↻ "
+        room = content - self._width(refresh) - 1
+        title = self.explorer_path or ""
         if self._width(title) > room:  # keep the path's tail, by width
             kept, used = "", 0
-            for char in reversed(self.explorer_path or ""):
+            for char in reversed(title):
                 w = char_width(char)
-                if used + w > room - 9:
+                if used + w > room - 1:
                     break
                 kept = char + kept
                 used += w
-            title = " Files: …" + kept
-        bg = theme.besc(theme.TEXT)
-        edge = bg + theme.besc(theme.LINE)
-        title_style = theme.besc(theme.ACCENT_BOLD) if self.explorer_focus \
-            else theme.besc(theme.MUTED)
-        top = self.TOP
-        out.append(("\x1b[%d;%dH" % (top + 1, col)).encode() + edge
-                   + "╭".encode()
-                   + bg + title_style + title.encode() + edge
-                   + ("─" * max(0, room - self._width(title))).encode()
-                   + bg + theme.besc(theme.ACCENT) + refresh.encode() + edge
-                   + "╮".encode() + b"\x1b[0m")
-        self._explorer_refresh_hit = (col + 1 + room, col + 1 + inner)
-        visible = max(1, height - 2)
+            title = "…" + kept
+        title_style = theme.ACCENT_BOLD if self.explorer_focus \
+            else theme.MUTED
+        line = theme.besc(theme.LINE) + "│".encode() + b"\x1b[0m"
+        out = [("\x1b[%d;1H" % (top + 1)).encode() + theme.besc(title_style)
+               + self._pad(" " + title, content - self._width(refresh))
+               .encode() + theme.besc(theme.ACCENT) + refresh.encode() + line]
+        self._explorer_refresh_hit = (content - self._width(refresh) + 1,
+                                      content + 1)
+        visible = max(1, area_h - 1)
         if self.explorer_sel < self.explorer_scroll:
             self.explorer_scroll = self.explorer_sel
         if self.explorer_sel >= self.explorer_scroll + visible:
@@ -3812,21 +3823,17 @@ class Client(object):
             index = self.explorer_scroll + row
             if index < len(self.explorer_entries):
                 name, is_dir, _path = self.explorer_entries[index]
-                label = name + ("/" if is_dir else "")
+                label = "  " + name + ("/" if is_dir else "")
                 selected = index == self.explorer_sel
             else:
                 label, selected = "", False
-            selected_style = theme.besc(theme.SELECTED) \
-                if self.explorer_focus else theme.besc(theme.ACCENT_BOLD)
-            style = selected_style if selected else bg + theme.besc(theme.TEXT)
-            out.append(("\x1b[%d;%dH" % (row + 2 + top, col)).encode()
-                       + edge + "│".encode() + style
-                       + self._pad(label, inner).encode()
-                       + edge + "│".encode() + b"\x1b[0m")
-        out.append(("\x1b[%d;%dH" % (height + top, col)).encode() + edge
-                   + ("╰" + ("─" * inner) + "╯").encode() + b"\x1b[0m")
-        gap = ("\x1b[%%d;%dH " % (width + 1)).encode()  # pane-side margin
-        out += [gap % (row + 1 + top) for row in range(height)]
+            style = theme.TEXT
+            if selected:
+                style = theme.SELECTED if self.explorer_focus \
+                    else theme.ACCENT_BOLD
+            out.append(("\x1b[%d;1H" % (row + 2 + top)).encode()
+                       + theme.besc(style)
+                       + self._pad(label, content).encode() + line)
         return b"".join(out)
 
     REPEAT_TIME = 0.5
