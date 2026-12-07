@@ -314,14 +314,9 @@ class HostMenuTests(unittest.TestCase):
         self.assertIn("SHA256:abcdefghijklmnop", text)
         client._reverse_activate()  # copy
         self.assertEqual(calls, [("copy", "work")])
-        client.reverse_sel = 1  # install -> host picker -> result
-        client._reverse_activate()
-        self.assertEqual(client.reverse_stage, "key-host")
-        result = client._reverse_activate()
-        self.assertEqual(result.action, "key-install")
-        self.assertEqual(result.arg, (key, host))
-        client._open_keys(key)
-        client.reverse_sel = 3  # 삭제… -> confirm -> files
+        labels = [r["label"] for r in client._reverse_rows()]
+        self.assertFalse(any("설치" in label for label in labels))
+        client.reverse_sel = 2  # 삭제… -> confirm -> files
         client._reverse_activate()
         self.assertEqual(client.reverse_stage, "key-delete")
         client._reverse_key(b"q")
@@ -334,7 +329,7 @@ class HostMenuTests(unittest.TestCase):
         client.reverse_sel = 0
         self.assertEqual(client._reverse_activate().action, "key-generate")
         client._open_keys(key)
-        client.reverse_sel = 3
+        client.reverse_sel = 2
         client._reverse_activate()
         client.reverse_sel = 1
         client._reverse_activate()

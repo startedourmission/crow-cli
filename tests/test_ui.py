@@ -872,15 +872,32 @@ class SidebarKeyboardTests(unittest.TestCase):
         self.press(client, b"\x1b[A")
         self.assertEqual(self.highlighted(client)[0], "집")
         self.assertIn("Esc 나가기", client._bar_text()[1])
-        self.press(client, b"\r")
-        self.assertTrue(client.reverse_open)
-        self.assertEqual(client._pending_host["name"], "집")
-        self.press(client, b"q")  # closing the panel lands back here
-        self.assertFalse(client.reverse_open)
+        self.press(client, b"\r")  # the host's popup, like a session's
+        self.assertEqual(client.menu["title"], "집")
+        self.assertEqual(client.menu["x"], client._sidebar_span()[1] + 1)
+        self.press(client, b"q")  # closing it lands back here
+        self.assertIsNone(client.menu)
         self.assertTrue(client.sidebar_focus)
         self.press(client, b"\x1b")
         client._input(b"", {}, flush_esc=True)
         self.assertFalse(client.sidebar_focus)
+
+    def test_host_popup_runs_an_agent_or_connects(self):
+        client = self.make_client()
+        self.press(client, b"\x02", b"h", b"\r")
+        labels = [i.get("label") for i in client.menu["items"]]
+        self.assertIn("리버스 에이전트 실행 →", labels)
+        self.assertFalse(any("설치" in (l or "") for l in labels))
+        index = labels.index("리버스 에이전트 실행 →")
+        self.assertIsNone(client._menu_activate(index))
+        self.assertTrue(client.reverse_open)
+        self.assertEqual(client.reverse_stage, "provider")
+        self.assertEqual(client._pending_host["name"], "mac")
+        client.reverse_open = False
+        client._host_menu(self.hosts[0], 30, 5)
+        result = client._menu_activate(0)
+        self.assertEqual((result.action, result.arg["name"]),
+                         ("ssh-connect", "mac"))
 
     def test_host_shortcuts_and_session_switch(self):
         client = self.make_client()
@@ -1827,10 +1844,12 @@ class PanelWidthTests(unittest.TestCase):
         client.reverse_data = {"hosts": []}
         area_w = client._area()[2]
         width = min(40, area_w)
-        area_h = client._area()[3]
         chunk = client._reverse_chunk()
-        # title + subtitle + visible rows + bottom, each exactly `width`
-        self.assertEqual(self._display_width(chunk), width * area_h)
+        # title + subtitle + its rows + bottom, each exactly `width`; the
+        # panel is only as tall as what it lists
+        height = len(client._reverse_rows()) + 3
+        self.assertLess(height, client._area()[3])
+        self.assertEqual(self._display_width(chunk), width * height)
 
     def test_explorer_panel_rows_are_exact_width(self):
         from crowcli.client import Client

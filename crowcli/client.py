@@ -29,6 +29,7 @@ from .vt import DEFAULT_ATTR, Screen, char_width, sgr_for
 
 PREFIX = b"\x02"  # Ctrl-B, like tmux
 RULE = object()  # a sidebar row drawn as a line
+GAP = object()  # a blank sidebar row that goes first when space runs out
 
 HELP_KEYS = [
     ("d", "detach (세션 유지)"),
@@ -365,6 +366,7 @@ class Client(object):
         self._outer_modes = None
         self._last_bar = 0.0
         self._last_chrome = None  # what the last _render sent besides panes
+        self._last_panel = 0  # rows of the host panel at the last _render
         self._prefix_pending = False
         self._repeat_until = 0.0  # tmux repeat-time after C-b arrow
         self._early_input = b""  # keys typed during the colour probe
@@ -803,8 +805,7 @@ class Client(object):
             if tone_style == theme.OK:
                 return "●", theme.OK
             return "● " + status, tone_style
-        lines.append((" 세션", heading, None))
-        for session in data.get("sessions", []):
+        def session_line(session):
             current = session.get("current")
             status = session.get("status", "")
             right, right_style = mark(
@@ -814,19 +815,60 @@ class Client(object):
             lines.append(((("▌ " if current else "  ") + session["name"],
                            right, right_style),
                           theme.ACCENT_BOLD if current else plain, action))
-        lines.append(("  + 새 세션", action_style, ("new-session", None)))
-        lines.append((RULE, theme.LINE, None))
-        lines.append((" 호스트", heading, None))
+
+        def section_end():  # a little air, then a line to the divider
+            lines.append(("", plain, None))
+            lines.append((RULE, theme.LINE, None))
+
+        sessions = data.get("sessions", [])
+
+        def reverse_host(session):
+            host = session.get("host")
+            if session.get("kind", "").endswith("-local"):
+                return "로컬 샌드박스"
+            return host[0] if host else "?"
+        groups = [(" 로컬 세션", [x for x in sessions if not (
+            x.get("kind", "local").startswith("reverse")
+            or x.get("kind") == "ssh")])]
+        hosts_seen = []
+        for session in sessions:
+            if session.get("kind", "").startswith("reverse") and \
+                    reverse_host(session) not in hosts_seen:
+                hosts_seen.append(reverse_host(session))
+        for where in hosts_seen:  # one section per host it runs on
+            groups.append((" 리버스 · %s" % where, [
+                x for x in sessions
+                if x.get("kind", "").startswith("reverse")
+                and reverse_host(x) == where]))
+        ssh = [x for x in sessions if x.get("kind") == "ssh"]
+        if ssh:
+            groups.append((" 원격 세션 · SSH", ssh))
+        for number, (title, group) in enumerate(groups):
+            if number:
+                section_end()
+            lines.append((title, heading, None))
+            for session in group:
+                session_line(session)
+            if title == " 로컬 세션":
+                lines.append(("  + 새 세션", action_style,
+                              ("new-session", None)))
+        # Hosts and keys sit at the bottom, apart from the sessions.
+        bottom = [(RULE, theme.LINE, None), (" 호스트", heading, None)]
         for host in data.get("hosts", []):
             state, color = self._host_state(host)
             right, right_style = mark(state, tone.get(color, theme.MUTED))
-            lines.append((("  " + host.get("name", "?"), right,
-                           right_style), plain, ("reverse-host", host)))
-        lines.append(("  + 호스트 추가…", action_style, ("add-host", None)))
+            bottom.append((("  " + host.get("name", "?"), right,
+                            right_style), plain, ("reverse-host", host)))
+        bottom.append(("  + 호스트 추가…", action_style, ("add-host", None)))
         keys = data.get("keys", [])
-        lines.append((RULE, theme.LINE, None))
-        lines.append((("  SSH 키 관리…", "%d" % len(keys) if keys else "",
-                       theme.MUTED), action_style, ("keys", None)))
+        bottom += [("", plain, None), (RULE, theme.LINE, None),
+                   (("  SSH 키 관리…", "%d" % len(keys) if keys else "",
+                     theme.MUTED), action_style, ("keys", None))]
+        if len(lines) + len(bottom) + 1 > area_h:  # too long: drop the air
+            lines = [x for x in lines if x[0] is not GAP]
+            bottom = [x for x in bottom if x[0] is not GAP]
+        room = area_h - len(lines) - len(bottom)
+        lines += [("", plain, None)] * max(1, room) + bottom
         items = []
         for _text, _style, action in lines:  # RULE rows have no action
             if action and (not items or self._action_key(items[-1])
@@ -850,6 +892,8 @@ class Client(object):
             if picked is not None and action and \
                     self._action_key(action) == picked:
                 style = theme.SELECTED
+            if text is GAP:
+                text = ""
             if text is RULE:  # a section break that meets the divider
                 out.append(("\x1b[%d;1H" % (row + 1 + self.TOP)).encode()
                            + theme.besc(theme.LINE)
@@ -885,11 +929,17 @@ class Client(object):
             if row != gy - 1 - self.TOP:
                 continue
             kind, arg = action
+            gx = self._beside_sidebar()  # never over the list itself
             if kind in ("switch-session", "current-session"):
                 self._session_menu(arg, kind == "current-session", gx, gy)
             elif kind == "reverse-host":
-                self._open_reverse_for_host(arg)
+                self._host_menu(arg, gx, gy)
             return
+
+    def _beside_sidebar(self):
+        """1-based column for a popup opened from the sidebar: its left
+        edge sits on the sidebar's divider, so the list stays in view."""
+        return self._sidebar_span()[1] + 1
 
     def _sidebar_row_of(self, action):
         key = self._action_key(action)
@@ -905,8 +955,9 @@ class Client(object):
         if kind == "new-session":
             self.sidebar_focus = False
             return AttachResult("new-session", self._active_cwd())
-        if kind == "reverse-host":
-            self._open_reverse_for_host(arg)
+        if kind == "reverse-host":  # the same popup a session gets
+            self._host_menu(arg, self._beside_sidebar(),
+                            self._sidebar_row_of(action))
         elif kind == "add-host":
             self._open_host_form()
         elif kind in ("key", "keys"):
@@ -1066,6 +1117,12 @@ class Client(object):
     # -- rendering -------------------------------------------------------------
     def _render(self, out, rects, force=False):
         active = self._active()
+        # The host panel is only as tall as its rows: when it shrinks or
+        # closes, the panes under it must be redrawn whole.
+        panel = self._reverse_visible() if self.reverse_open else 0
+        if panel != self._last_panel:
+            force = True
+            self._last_panel = panel
         chunks = []
         for runtime in self.runtimes:
             rect = rects.get(runtime.id)
@@ -2110,7 +2167,7 @@ class Client(object):
         self._pending_host = host
         self.reverse_sel = 0
 
-    KEY_STAGES = ("keys", "key", "key-host", "key-delete")
+    KEY_STAGES = ("keys", "key", "key-delete")
 
     def _key_rows(self):
         key = self._pending_key or {}
@@ -2134,8 +2191,7 @@ class Client(object):
                                      if fingerprint else "")})
             return rows
         if self.reverse_stage == "key":
-            rows = [{"kind": "key-copy", "label": "공개키 클립보드에 복사"},
-                    {"kind": "key-install", "label": "서버에 공개키 설치 →"}]
+            rows = [{"kind": "key-copy", "label": "공개키 클립보드에 복사"}]
             if key.get("managed"):
                 rows += [{"kind": "key-rename", "label": "이름 변경…"},
                          {"kind": "key-remove", "label": "삭제…"}]
@@ -2149,16 +2205,6 @@ class Client(object):
                      {"kind": "info", "label": "사용  " + (
                          ", ".join(key.get("hosts") or []) or "없음")}]
             return rows
-        if self.reverse_stage == "key-host":
-            hosts = self.reverse_data.get("hosts") or \
-                self._sidebar_data.get("hosts", [])
-            if not hosts:
-                return [{"kind": "info",
-                         "label": "저장된 호스트가 없습니다"}]
-            return [{"kind": "key-host-pick", "host": host,
-                     "label": "%s — %s" % (host.get("name", "?"),
-                                           host.get("address", ""))}
-                    for host in hosts]
         rows = [{"kind": "key-unregister",
                  "label": "등록만 해제 (파일은 그대로)"}]
         if not key.get("imported"):
@@ -2177,11 +2223,6 @@ class Client(object):
             return AttachResult("key-generate", None)
         elif kind == "key-copy" and "copy" in self.key_actions:
             self._flash(self.key_actions["copy"](key))
-        elif kind == "key-install":
-            self.reverse_stage = "key-host"
-        elif kind == "key-host-pick":
-            self.reverse_open = False
-            return AttachResult("key-install", (key, row["host"]))
         elif kind == "key-rename":
             self.reverse_open = False
             return AttachResult("key-rename", key)
@@ -2203,7 +2244,7 @@ class Client(object):
         return None
 
     def _key_back(self):
-        if self.reverse_stage in ("key-host", "key-delete"):
+        if self.reverse_stage == "key-delete":
             self.reverse_stage = "key"
         elif self.reverse_stage == "key":
             self.reverse_stage = "keys"
@@ -2282,7 +2323,6 @@ class Client(object):
                 {"kind": "reverse-open",
                  "label": "리버스 에이전트 실행 →"},
                 {"kind": "check", "label": "키·연결 확인" + suffix},
-                {"kind": "install", "label": "공개키 서버에 설치"},
                 {"kind": "info", "label": ""},
                 {"kind": "host-edit", "label": "호스트 수정…"},
                 {"kind": "host-delete", "label": "호스트 삭제…"},
@@ -2369,9 +2409,6 @@ class Client(object):
         elif row["kind"] == "check":
             self.reverse_open = False
             return AttachResult("host-check", self._pending_host)
-        elif row["kind"] == "install":
-            self.reverse_open = False
-            return AttachResult("host-install-key", self._pending_host)
         elif row["kind"] == "target":
             self._cycle_target()
         elif row["kind"] == "provider":
@@ -2424,7 +2461,7 @@ class Client(object):
 
     def _reverse_can_go_back(self):
         stage = self.reverse_stage
-        return stage in ("key", "key-host", "key-delete", "host-delete",
+        return stage in ("key", "key-delete", "host-delete",
                          "history") \
             or (stage == "provider" and bool(self._pending_host))
 
@@ -2478,6 +2515,13 @@ class Client(object):
         if result is not None:
             self._explorer_result = result
 
+    def _reverse_visible(self, rows=None):
+        """Rows the panel lists: its content, capped by the screen."""
+        area_h = self._area()[3]
+        if rows is None:
+            rows = self._reverse_rows()
+        return max(1, min(len(rows), area_h - 3))
+
     def _reverse_chunk(self):
         _x, _y, area_w, area_h = self._area()
         width = min(40, area_w)
@@ -2506,8 +2550,6 @@ class Client(object):
             subtitle = " 관리 키 + ~/.ssh 자동 발견"
         elif self.reverse_stage == "key":
             subtitle = " " + key_name
-        elif self.reverse_stage == "key-host":
-            subtitle = " %s 공개키를 설치할 호스트" % key_name
         elif self.reverse_stage == "key-delete":
             subtitle = " %s 삭제" % key_name
         elif self.reverse_stage == "host-delete" and self._pending_host:
@@ -2532,7 +2574,7 @@ class Client(object):
                    + self._pad(subtitle, inner).encode()
                    + edge + "│".encode() + b"\x1b[0m")
         rows = self._reverse_rows()
-        visible = max(1, area_h - 3)
+        visible = self._reverse_visible(rows)  # as tall as its rows
         if self.reverse_sel < self.reverse_scroll:
             self.reverse_scroll = self.reverse_sel
         if self.reverse_sel >= self.reverse_scroll + visible:
@@ -2554,8 +2596,11 @@ class Client(object):
                        + edge + "│".encode() + b"\x1b[0m")
         hint = " Enter 열기 · q 닫기 " if self.reverse_stage == "keys" \
             else " Enter 선택 · q 뒤로 " if keys \
+            else " Enter 선택 · q 닫기 " \
+            if self.reverse_stage in ("menu", "host-delete") \
             else " Enter 시작 · Tab 대상 변경 · q 닫기 "
-        out.append(("\x1b[%d;%dH" % (area_h + top, col)).encode() + edge
+        out.append(("\x1b[%d;%dH" % (visible + 3 + top, col)).encode()
+                   + edge
                    + "╰".encode() + bg + theme.besc(theme.MUTED) + hint.encode()
                    + edge + ("─" * max(0, inner - self._width(hint))
                              + "╯").encode() + b"\x1b[0m")
@@ -2727,7 +2772,7 @@ class Client(object):
                      "이름 바꾸기·삭제", theme.MUTED))
         rows.append(("  Ctrl-V: 클립보드 이미지를 원격 pane에 경로로 첨부",
                      theme.MUTED))
-        rows.append(("  사이드바 SSH 키: 생성·공개키 복사·서버 설치·이름 변경·삭제",
+        rows.append(("  사이드바 SSH 키: 생성·공개키 복사·이름 변경·삭제",
                      theme.MUTED))
         return rows
 
@@ -3363,6 +3408,40 @@ class Client(object):
                   {"label": "세션 삭제…", "danger": True,
                    "do": lambda: self._confirm_kill_session(name)}]
         self._open_menu(items, gx, gy, title=name)
+
+    def _host_menu(self, host, gx, gy):
+        """A host's popup, shaped like a session's: connect, run an agent
+        there, check it, edit or delete it."""
+        def reverse():
+            self._open_reverse_for_host(host)
+            self.reverse_stage = "provider"
+            self.reverse_sel = 0
+
+        def disconnect():
+            self._sidebar_at = 0.0
+            return AttachResult("host-disconnect", host)
+
+        def delete():
+            if self.host_form and "delete" in self.host_form:
+                self._flash(self.host_form["delete"](host))
+            self._sidebar_at = 0.0
+        connected = bool(host.get("ssh_session"))
+        items = [{"label": "SSH 세션으로 이동" if connected
+                  else "SSH 접속 (터미널 열기)",
+                  "do": lambda: AttachResult("ssh-connect", host)}]
+        if connected:
+            items.append({"label": "SSH 연결 끊기", "do": disconnect})
+        items += [{"label": "리버스 에이전트 실행 →", "do": reverse},
+                  {"label": "키·연결 확인",
+                   "do": lambda: AttachResult("host-check", host)},
+                  self.MENU_SEP,
+                  {"label": "호스트 수정…",
+                   "do": lambda: self._open_host_form(host)},
+                  {"label": "호스트 삭제…", "danger": True,
+                   "do": lambda: self._menu_confirm(
+                       "%s 삭제할까요?" % host.get("name", "?"),
+                       "삭제 (열린 세션은 그대로)", delete)}]
+        self._open_menu(items, gx, gy, title=host.get("name", "?"))
 
     def _confirm_kill_session(self, name):
         self._menu_confirm("%s 삭제할까요?" % name, "삭제 (실행 중인 것 모두 종료)",

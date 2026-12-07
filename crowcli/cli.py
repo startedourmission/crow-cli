@@ -265,6 +265,38 @@ def remote_install(host):
                        "crow-session\""], timeout=120)
 
 
+def runtime_stamp():
+    """A digest of the runtime remote_install copies: it changes whenever
+    any of those files does."""
+    repo = os.path.dirname(ENTRY)
+    digest = hashlib.sha256()
+    names = ["crow", os.path.join("src", "crow-session.c")] + sorted(
+        os.path.join("crowcli", n)
+        for n in os.listdir(os.path.join(repo, "crowcli"))
+        if n.endswith(".py"))
+    for name in names:
+        digest.update(name.encode())
+        with open(os.path.join(repo, name), "rb") as handle:
+            digest.update(handle.read())
+    return digest.hexdigest()[:16]
+
+
+def ensure_runtime(host):
+    """Install the runtime on the server unless it already has this very
+    version. Every agent start goes through here (a new session, a folder
+    change, another pane): an agent started on a stale copy keeps that
+    copy's bugs for its whole life."""
+    stamp = runtime_stamp()
+    found = remote_exec(host, ["cat", "~/.crow-cli/lib/.stamp"],
+                        check=False).stdout.strip()
+    if found == stamp:
+        return False
+    remote_install(host)
+    remote_exec(host, ["sh", "-c", "cat > \"$HOME/.crow-cli/lib/.stamp\""],
+                stdin_data=stamp + "\n")
+    return True
+
+
 # ---------------------------------------------------------------- bridge
 def bridge_state_path(root):
     digest = hashlib.sha256(
@@ -668,10 +700,18 @@ def run_attach(name):
             with_registry(mark_attached)
 
             def status_text(session=session, current=window):
-                detail = session["kind"]
-                provider = current.get("meta", {}).get("provider")
-                if provider:
-                    detail += "/" + provider
+                meta = current.get("meta", {})
+                where = session_where(session, meta)
+                kind = session["kind"]
+                if kind.startswith("reverse"):
+                    detail = "%s @ %s" % (
+                        where.get("provider") or "reverse",
+                        "로컬 샌드박스" if kind.endswith("-local") else
+                        (where.get("host") or ("?",))[0])
+                elif where.get("host"):
+                    detail = "ssh @ %s" % where["host"][0]
+                else:
+                    detail = kind
                 return " %s · %s " % (session["name"], detail)
 
             def window_tabs(session=session, current=window):
@@ -916,43 +956,8 @@ def run_attach(name):
                 except EOFError:
                     pass
                 continue
-            if result.action in ("key-generate", "key-rename",
-                                 "key-install"):
+            if result.action in ("key-generate", "key-rename"):
                 key_screen(result.action, result.arg, notice)
-                continue
-            if result.action == "host-install-key":
-                record = host_record(result.arg)
-                reg = registry_mod.load_registry()
-                key = find_key(reg, record.get("identity")) \
-                    if record.get("identity") else None
-                if key is None:
-                    keys = reg.data.get("keys", [])
-                    key = find_key(reg, keys[0]["name"]) if keys else None
-                if key is None:
-                    print("[crow-cli] 설치할 키가 없습니다. 먼저 만드세요: "
-                          "crow key add work")
-                else:
-                    print("[crow-cli] %s 공개키를 %s에 설치합니다 "
-                          "(서버 비밀번호를 한 번 물을 수 있어요)"
-                          % (key["name"], record["address"]))
-                    if install_key(record, key):
-                        if record.get("identity") != key["path"] and \
-                                find_host(reg, record.get("name")):
-
-                            def bind(reg, path=key["path"],
-                                     hname=record.get("name")):
-                                saved = find_host(reg, hname)
-                                if saved:
-                                    saved["identity"] = path
-                            with_registry(bind)
-                        notice["text"] = None
-                    else:
-                        notice["text"] = "키 설치 실패: %s" \
-                            % record["address"]
-                try:
-                    pause()
-                except EOFError:
-                    pass
                 continue
             if result.action == "reverse-start":
                 payload = result.arg
@@ -979,8 +984,9 @@ def run_attach(name):
                         ValueError) as error:
                     detail = error.code if isinstance(error, SystemExit) \
                         else str(error)
-                    notice["text"] = "리버스 시작 실패: %s" % detail
-                    eprint("crow-cli: ✗ %s" % notice["text"])
+                    # Shown here, on the plain terminal, until Enter;
+                    # the screen comes back clean, with no notice.
+                    eprint("crow-cli: ✗ 리버스 시작 실패: %s" % detail)
                     try:
                         pause()
                     except EOFError:
@@ -1003,8 +1009,9 @@ def run_attach(name):
                         ValueError, KeyError) as error:
                     detail = error.code if isinstance(error, SystemExit) \
                         else str(error)
-                    notice["text"] = "폴더 변경 실패: %s" % detail
-                    eprint("crow-cli: ✗ %s" % notice["text"])
+                    # Shown here, on the plain terminal, until Enter;
+                    # the screen comes back clean, with no notice.
+                    eprint("crow-cli: ✗ 폴더 변경 실패: %s" % detail)
                     try:
                         pause()
                     except EOFError:
@@ -1043,8 +1050,9 @@ def run_attach(name):
                         ValueError, KeyError) as error:
                     detail = error.code if isinstance(error, SystemExit) \
                         else str(error)
-                    notice["text"] = "리버스 pane 시작 실패: %s" % detail
-                    eprint("crow-cli: ✗ %s" % notice["text"])
+                    # Shown here, on the plain terminal, until Enter;
+                    # the screen comes back clean, with no notice.
+                    eprint("crow-cli: ✗ 리버스 pane 시작 실패: %s" % detail)
                     try:
                         pause()
                     except EOFError:
@@ -1969,15 +1977,6 @@ def remove_key(name, delete_files=False):
     return key, deleted
 
 
-def bind_host_key(host_name, path):
-    def bind(reg):
-        saved = find_host(reg, host_name)
-        if saved:
-            saved["identity"] = path
-        return bool(saved)
-    return with_registry(bind)
-
-
 def key_screen(action, arg, notice):
     """The UI key actions that need typing (name, passphrase, server
     password) run on the plain terminal between attaches."""
@@ -1992,25 +1991,10 @@ def key_screen(action, arg, notice):
             info = key_fingerprint(record["path"]) or {}
             print("✓ %s 생성됨 %s" % (record["name"], info.get("sha256", "")))
             print(copy_public_key(dict(record)))
-            print("서버에 넣으려면: 사이드바 SSH 키 → %s → 서버에 공개키 설치"
-                  % record["name"])
         elif action == "key-rename":
             print("[crow-cli] 키 이름 변경: %s" % arg["name"])
             new = rename_key(arg["name"], input("새 이름: ").strip())
             print("✓ %s → %s" % (arg["name"], new))
-        elif action == "key-install":
-            key, host = arg
-            record = host_record(host)
-            print("[crow-cli] %s 공개키를 %s에 설치합니다 (서버 비밀번호를 "
-                  "한 번 물을 수 있어요)" % (key["name"], record["address"]))
-            if install_key(record, key):
-                if record.get("name") and \
-                        bind_host_key(record["name"], key["path"]):
-                    print("✓ %s 호스트의 키로 지정함" % record["name"])
-                notice["text"] = None
-            else:
-                print("✗ 설치 실패 — 주소/비밀번호를 확인하세요")
-                notice["text"] = "키 설치 실패: %s" % record["address"]
     except ValueError as error:
         print("✗ %s" % error)
     except (KeyboardInterrupt, EOFError):
@@ -2136,41 +2120,6 @@ def cmd_key_rm(args):
     return 0
 
 
-def install_key(record, key=None):
-    """ssh-copy-id the key onto the host (interactive: may ask the
-    server password once). Returns True on success."""
-    args = ["ssh-copy-id"]
-    if key:
-        args += ["-i", key["path"]]
-    if record.get("port"):
-        args += ["-p", str(record["port"])]
-    args.append(record["address"])
-    print(" ".join(args))
-    result = subprocess.run(args)
-    return result.returncode == 0
-
-
-def cmd_key_install(args):
-    reg = registry_mod.load_registry()
-    key = find_key(reg, args.key)
-    if key is None:
-        raise SystemExit("crow-cli: no such key %r (crow keys)" % args.key)
-    record = host_record(args.host, reg)
-    if not install_key(record, key):
-        raise SystemExit("crow-cli: 키 설치 실패 — 주소/비밀번호를 확인하세요")
-    if record.get("name") and find_host(reg, record["name"]):
-
-        def bind(reg):
-            saved = find_host(reg, record["name"])
-            if saved:
-                saved["identity"] = key["path"]
-        with_registry(bind)
-        print("%s 호스트의 키로 지정함" % record["name"])
-    print("확인: crow host check %s" % (record.get("name")
-                                       or record["address"]))
-    return 0
-
-
 def check_host(record):
     """연결 + 키 인증 확인 (Crow의 키 확인). Returns True if ssh works."""
     from .client import Client
@@ -2199,8 +2148,6 @@ def check_host(record):
     state = Client.classify_probe_error(result.stderr or "")
     print("✗ %s" % state)
     if "인증" in state:
-        print("  → 공개키가 서버에 없으면: crow key install <키> %s"
-              % (record.get("name") or record["address"]))
         print("  → 비밀번호로 접속해 키부터 넣으려면: crow ssh %s"
               % (record.get("name") or record["address"]))
     return False
@@ -2392,6 +2339,7 @@ def start_reverse_pane(window, pane, client_id):
         request.update(bridge_port=meta["bridge_remote_port"],
                        python="python3",
                        runtime_path="$HOME/.crow-cli/lib/crow")
+        ensure_runtime(record)  # never start an agent on a stale copy
         prepared = remote_prepare(record, request)
         remote_start(record, pane["id"], prepared["directory"],
                      prepared["command"])
@@ -2530,9 +2478,9 @@ def launch_reverse_agent(provider, client_root, name=None, host_ref=None,
                              "user@server, a saved host (crow host add), "
                              "or --local for a sandbox)")
         host = record
-        eprint("crow-cli: installing runtime on %s ..." % record["address"])
+        eprint("crow-cli: checking the runtime on %s ..." % record["address"])
         try:
-            remote_install(host)
+            ensure_runtime(host)
         except subprocess.CalledProcessError as error:
             detail = (error.stderr or "").strip().splitlines()
             raise SystemExit(
@@ -2764,10 +2712,6 @@ def build_parser():
     kp.add_argument("name")
     kp.add_argument("--force", action="store_true")
     kp.set_defaults(fn=cmd_key_rm)
-    kp = key_sub.add_parser("install", help="공개키를 서버에 설치")
-    kp.add_argument("key")
-    kp.add_argument("host")
-    kp.set_defaults(fn=cmd_key_install)
     p.set_defaults(fn=cmd_keys)
 
     p = sub.add_parser("ssh", help="호스트에 SSH 접속 (세션으로 열림)")

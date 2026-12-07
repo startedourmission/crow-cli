@@ -543,6 +543,49 @@ class RemoteForwardTests(unittest.TestCase):
                              "up")
 
 
+class RuntimeStampTests(unittest.TestCase):
+    """The server copy of crow is refreshed whenever it differs, on every
+    agent start, not only when a session is first created."""
+
+    def setUp(self):
+        from crowcli import cli
+        self.cli = cli
+        self.saved = (cli.remote_exec, cli.remote_install)
+        self.remote = {"stamp": ""}
+        self.installs = []
+
+        class Done(object):
+            def __init__(self, out=""):
+                self.stdout = out
+
+        def remote_exec(host, argv, check=True, timeout=30, stdin_data=None):
+            if argv[:1] == ["cat"]:
+                return Done(self.remote["stamp"] + "\n")
+            if stdin_data is not None:
+                self.remote["stamp"] = stdin_data.strip()
+            return Done()
+        cli.remote_exec = remote_exec
+        cli.remote_install = lambda host: self.installs.append(host)
+
+    def tearDown(self):
+        self.cli.remote_exec, self.cli.remote_install = self.saved
+
+    def test_installs_once_per_version(self):
+        host = {"address": "u@h"}
+        self.assertTrue(self.cli.ensure_runtime(host))  # stale/missing
+        self.assertEqual(self.remote["stamp"], self.cli.runtime_stamp())
+        self.assertFalse(self.cli.ensure_runtime(host))  # up to date
+        self.assertEqual(len(self.installs), 1)
+        self.remote["stamp"] = "0123456789abcdef"  # an older crow
+        self.assertTrue(self.cli.ensure_runtime(host))
+        self.assertEqual(len(self.installs), 2)
+
+    def test_restarting_a_pane_checks_the_runtime(self):
+        import inspect
+        source = inspect.getsource(self.cli.start_reverse_pane)
+        self.assertIn("ensure_runtime(record)", source)
+
+
 class BridgeWatchTests(unittest.TestCase):
     def test_dead_tool_tunnels_reopen_and_stale_ports_are_cleared(self):
         from unittest import mock
