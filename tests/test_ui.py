@@ -123,9 +123,9 @@ class UiTests(unittest.TestCase):
                                 (n, i == 2) for i, n in enumerate(tabs)])
             client._winsize = lambda: (80, 24)
             client._bar_chunk()
-            x0 = next(b[0] for b in client._bar_buttons
+            x0 = next(b[0] for b in client._tab_buttons
                       if b[2] == ("window", index))
-            return ("\x1b[<2;%d;24M" % (x0 + 1)).encode()
+            return ("\x1b[<2;%d;1M" % (x0 + 1)).encode()  # tab row
         self.attach([
             (right_click(0, names), 0.4),        # 0: 이동/이름/닫기
             (b"\x1b[B\r", 0.4),                  # 이름 바꾸기…
@@ -300,7 +300,7 @@ class UiTests(unittest.TestCase):
         self.env["CROWCLI_CLIPBOARD"] = "osc52"  # never touch the real one
         self.cli("new", "-d", "-s", "demo", "-c", self.ws.name)
         pane_col = 28 + 1 + 2  # sidebar 27 + divider, then 2 cells in
-        click = ("\x1b[<0;%d;1M\x1b[<0;%d;1m" % (pane_col, pane_col)) \
+        click = ("\x1b[<0;%d;2M\x1b[<0;%d;2m" % (pane_col, pane_col)) \
             .encode()
         out = self.attach([
             (b"printf '\\033[2J\\033[HSELECT-ME-42 tail\\n'\r", 1.0),
@@ -469,7 +469,7 @@ class UiTests(unittest.TestCase):
             (b"\x02d", 1.0),
         ])
         self.assertIn("리버스".encode(), out)
-        self.assertIn("호스트 · 리버스".encode(), out)  # merged sidebar tab
+        self.assertIn(" 호스트".encode(), out)  # sidebar section
         self.assertIn("저장된 호스트가 없습니다".encode(), out)
         self.assertNotIn("로컬 샌드박스 실행".encode(), out)
         # The local fake-agent flow lives on the CLI (--local), not the UI.
@@ -561,12 +561,12 @@ class FailureDisplayTests(unittest.TestCase):
             "state": "연결 실패 (인증 오류)", "color": "31",
             "at": time.time()}
         out = client._sidebar_chunk()
-        self.assertIn("연결 실패 (인증 오류)".encode(), out)
+        self.assertIn("실패 (인증 오류)".encode(), out)
         self.assertIn("리버스 시작 실패".encode(), out)
         self.assertIn(theme.besc(theme.ALERT), out)  # red background
         self.assertIn("✗".encode(), out)
         # A failed host is red text on the normal sidebar, not a red block.
-        state_row = re.search("\x1b\\[([\\d;]*)m   ✗ 연결 실패 \\(인증".encode(),
+        state_row = re.search("\x1b\\[([\\d;]*)m✗ 실패 \\(인증".encode(),
                               out)
         self.assertEqual(state_row.group(1), theme.ERR.encode())
 
@@ -866,7 +866,7 @@ class SidebarKeyboardTests(unittest.TestCase):
         client = self.make_client()
         self.press(client, b"\x02", b"h")
         self.assertTrue(client.sidebar_focus)
-        self.assertEqual(self.highlighted(client), ["mac", "● 연결됨"])
+        self.assertEqual(self.highlighted(client), ["mac"])
         self.press(client, b"j", b"j")
         self.assertEqual(self.highlighted(client), ["+ 호스트 추가…"])
         self.press(client, b"\x1b[A")
@@ -1175,7 +1175,7 @@ class MouseMenuTests(unittest.TestCase):
         self.client._sidebar_chunk()
         row = next(r for r, a in self.client._sidebar_rows
                    if a == ("switch-session", "work"))
-        self.press(("\x1b[<2;3;%dM" % (row + 1)).encode())
+        self.press(("\x1b[<2;3;%dM" % (row + 2)).encode())  # + tab row
         self.assertEqual(self.client.menu["title"], "work")
         self.click_menu("이름 바꾸기…")
         self.press(b"\x15", b"m", b"a", b"i", b"n")
@@ -1184,7 +1184,7 @@ class MouseMenuTests(unittest.TestCase):
         result = self.press(b"2", b"\r")
         self.assertEqual((result.action, result.arg),
                          ("rename-session", ("work", "main2")))
-        self.press(("\x1b[<2;3;%dM" % (row + 1)).encode())
+        self.press(("\x1b[<2;3;%dM" % (row + 2)).encode())
         self.click_menu("세션 삭제…")
         result = self.click_menu("삭제 (실행 중인 것 모두 종료)")
         self.assertEqual((result.action, result.arg),
@@ -1243,12 +1243,14 @@ class MouseMenuTests(unittest.TestCase):
     def test_bar_buttons_new_window_help_detach(self):
         bar = self.client._bar_chunk()
         self.assertIn(b" + ", bar)
-        buttons = dict((b[2], b) for b in self.client._bar_buttons
+        buttons = dict((b[2], (b, 30)) for b in self.client._bar_buttons
                        if isinstance(b[2], str))
+        buttons.update((b[2], (b, 1)) for b in self.client._tab_buttons
+                       if isinstance(b[2], str))  # + sits with the tabs
 
         def click(name):
-            x0 = buttons[name][0]
-            return self.press(("\x1b[<0;%d;30M" % x0).encode())
+            (x0, _x1, _name), row = buttons[name]
+            return self.press(("\x1b[<0;%d;%dM" % (x0, row)).encode())
         self.assertEqual(click("new-window").action, "new")
         self.assertIsNone(click("help"))
         self.assertTrue(self.client.help_open)
@@ -1261,9 +1263,9 @@ class MouseMenuTests(unittest.TestCase):
         self.client.windows_provider = lambda: [("main", True),
                                                 ("logs", False)]
         self.client._bar_chunk()
-        tab = next(b for b in self.client._bar_buttons
+        tab = next(b for b in self.client._tab_buttons
                    if b[2] == ("window", 1))
-        self.press(("\x1b[<2;%d;30M" % tab[0]).encode())
+        self.press(("\x1b[<2;%d;1M" % tab[0]).encode())
         self.assertEqual(self.client.menu["title"], "1:logs")
         menu_box = self.client._menu_chunk() and self.client.menu["box"]
         self.assertLess(menu_box[2], 30)  # drawn above the bar
@@ -1272,11 +1274,11 @@ class MouseMenuTests(unittest.TestCase):
         result = self.press(b"2", b"\r")
         self.assertEqual((result.action, result.arg),
                          ("rename-window", (1, "logs2")))
-        self.press(("\x1b[<2;%d;30M" % tab[0]).encode())
+        self.press(("\x1b[<2;%d;1M" % tab[0]).encode())
         result = self.click_menu("이 윈도우로 이동")
         self.assertEqual((result.action, result.arg),
                          ("switch", ("index", 1)))
-        self.press(("\x1b[<2;%d;30M" % tab[0]).encode())
+        self.press(("\x1b[<2;%d;1M" % tab[0]).encode())
         self.click_menu("윈도우 닫기…")
         result = self.click_menu("닫기 (안의 pane 모두 종료)")
         self.assertEqual((result.action, result.arg), ("kill-window", 1))
@@ -1482,15 +1484,15 @@ class MouseMenuTests(unittest.TestCase):
         index = [r["kind"] for r in client._reverse_rows()].index(
             "reverse-open")
         x = client._area()[0] + 3
-        self.press(("\x1b[<0;%d;%dM" % (x, index + 3)).encode())
+        self.press(("\x1b[<0;%d;%dM" % (x, index + 4)).encode())
         self.assertEqual(client.reverse_stage, "provider")  # one click
         client._reverse_chunk()
         x0, _x1 = client._reverse_back_hit
-        self.press(("\x1b[<0;%d;1M" % x0).encode())
+        self.press(("\x1b[<0;%d;2M" % x0).encode())
         self.assertEqual(client.reverse_stage, "menu")
         client._reverse_chunk()
         self.assertIn("닫기", client._reverse_back_label())
-        self.press(("\x1b[<0;%d;1M" % client._reverse_back_hit[0]).encode())
+        self.press(("\x1b[<0;%d;2M" % client._reverse_back_hit[0]).encode())
         self.assertFalse(client.reverse_open)
 
     def test_explorer_folder_single_click_and_refresh(self):
@@ -1501,13 +1503,13 @@ class MouseMenuTests(unittest.TestCase):
             client._toggle_explorer()
             client._explorer_chunk()
             names = [e[0] for e in client.explorer_entries]
-            row = names.index("sub") + 2
+            row = names.index("sub") + 3  # tab row + panel title
             self.press(("\x1b[<0;4;%dM" % row).encode())
             self.assertEqual(client.explorer_path,
                              os.path.realpath(os.path.join(ws, "sub")))
             Path(ws, "sub", "new.txt").write_text("x")
             client._explorer_chunk()
-            self.press(("\x1b[<0;%d;1M"
+            self.press(("\x1b[<0;%d;2M"
                         % client._explorer_refresh_hit[0]).encode())
             self.assertIn("new.txt", [e[0] for e in
                                       client.explorer_entries])
@@ -1725,20 +1727,18 @@ class WindowTabTests(unittest.TestCase):
                                                   ("build", False)])
         client._winsize = lambda: (100, 24)
         bar = client._bar_chunk()
-        self.assertIn(theme.besc(theme.SELECTED) + b" 1:logs ", bar)  # current
-        self.assertIn(b" 0:main ", bar)
-        tabs = [b for b in client._bar_buttons
-                if b[2] not in ("explorer", "sidebar", "new-window",
-                                "detach", "help")]
+        self.assertIn(theme.besc(theme.SELECTED) + b" 1 logs ", bar)  # current
+        self.assertIn(b" 0 main ", bar)
+        self.assertTrue(bar.startswith(b"\x1b[1;1H"))  # tabs: first row
+        tabs = [b for b in client._tab_buttons if b[2] != "new-window"]
         self.assertEqual([b[2] for b in tabs],
                          [("window", 0), ("window", 1), ("window", 2)])
-        # Tabs follow the session block (one gap cell); hints sit flush right.
-        session_end = len(" Hosts ▾") + len(" Files ") + len(" demo | shell ")
-        self.assertEqual(tabs[0][0], session_end + 2)
+        self.assertEqual(tabs[0][0], 2)  # flush left, one cell in
+        # Status row: session after the Hosts/Files toggles, hints right.
         self.assertIn(client.SESSION_STYLE + b" demo | shell ", bar)
         self.assertTrue(bar.endswith(b"C-b ? help \x1b[0m"))
         x = tabs[2][0] + 1
-        click = ("\x1b[<0;%d;24M\x1b[<0;%d;24m" % (x, x)).encode()
+        click = ("\x1b[<0;%d;1M\x1b[<0;%d;1m" % (x, x)).encode()
         result = client._input(click, {})
         self.assertEqual((result.action, result.arg), ("switch", ("index", 2)))
 

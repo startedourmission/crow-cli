@@ -122,19 +122,19 @@ class CliTests(unittest.TestCase):
         # while the child PTY is one row shorter (23).
         self.assertIn(b"\x1b[24;1H", out)
         self.assertIn(" demo · ".encode(), out)
-        self.assertIn(theme.besc(theme.SELECTED) + b" 0:win0 ", out)  # tab
+        self.assertIn(theme.besc(theme.SELECTED) + b" 0 win0 ", out)  # tab
         self.assertIn(b"C-b d detach", out)
-        self.assertIn(b"__SIZE__23 52", out)  # 80 - sidebar(27) - divider
+        self.assertIn(b"__SIZE__22 52", out)  # 80 - sidebar(27) - divider; 24 - 2 bar rows
         # The left sidebar is always drawn with sessions + hosts.
         self.assertNotIn(b"CROW-CLI", out)
         self.assertIn("세션".encode(), out)
         self.assertIn("호스트".encode(), out)
-        self.assertIn("실행 중".encode(), out)
-        # The last row is reserved on the outer terminal (scroll region
-        # stops at row 23) and the bar is repainted while typing, not
-        # just once at attach.
-        self.assertIn(b"\x1b[1;23r", out)
-        self.assertGreaterEqual(out.count(b" 0:win0 "), 4)
+        self.assertIn(theme.besc(theme.OK) + "●".encode(), out)  # running
+        # The first and last rows are reserved on the outer terminal
+        # (scroll region 2-23) and the bars are repainted while typing,
+        # not just once at attach.
+        self.assertIn(b"\x1b[2;23r", out)
+        self.assertGreaterEqual(out.count(b" 0 win0 "), 4)
 
     def test_window_switch_prefix(self):
         self.cli("new", "-d", "-s", "demo", "--", "exec /bin/sh")

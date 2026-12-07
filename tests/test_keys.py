@@ -302,8 +302,10 @@ class HostMenuTests(unittest.TestCase):
         client._refresh_sidebar()
         client._sidebar_chunk()
         row = next(r for r, (kind, _) in client._sidebar_rows
-                   if kind == "key")
-        client._sidebar_click(row + 1)
+                   if kind == "keys")
+        client._sidebar_click(row + 1 + client.TOP)
+        self.assertEqual(client.reverse_stage, "keys")
+        client._open_keys(key)  # picked from the key list
         self.assertEqual(client.reverse_stage, "key")
         screen = Screen(100, 30)
         screen.feed(client._reverse_chunk())
