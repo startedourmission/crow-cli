@@ -300,7 +300,7 @@ class UiTests(unittest.TestCase):
         self.env["CROWCLI_CLIPBOARD"] = "osc52"  # never touch the real one
         self.cli("new", "-d", "-s", "demo", "-c", self.ws.name)
         pane_col = 28 + 1 + 2  # sidebar 27 + divider, then 2 cells in
-        click = ("\x1b[<0;%d;2M\x1b[<0;%d;2m" % (pane_col, pane_col)) \
+        click = ("\x1b[<0;%d;3M\x1b[<0;%d;3m" % (pane_col, pane_col)) \
             .encode()
         out = self.attach([
             (b"printf '\\033[2J\\033[HSELECT-ME-42 tail\\n'\r", 1.0),
@@ -444,7 +444,7 @@ class UiTests(unittest.TestCase):
     def test_files_button_opens_explorer_and_file_in_editor_pane(self):
         self.cli("new", "-d", "-s", "demo", "-c", self.ws.name, "--",
                  "exec /bin/sh")
-        click_files = b"\x1b[<0;10;24M\x1b[<0;10;24m"  # after " Hosts "
+        click_files = b"\x1b[<0;10;1M\x1b[<0;10;1m"  # after " Hosts "
         out = self.attach([
             (click_files, 1.2),
             (b"\x1b[B\x1b[B\x1b[B", 0.8),   # .., sub/, fake-editor.sh -> note.txt
@@ -1175,7 +1175,8 @@ class MouseMenuTests(unittest.TestCase):
         self.client._sidebar_chunk()
         row = next(r for r, a in self.client._sidebar_rows
                    if a == ("switch-session", "work"))
-        self.press(("\x1b[<2;3;%dM" % (row + 2)).encode())  # + tab row
+        self.press(("\x1b[<2;3;%dM" % (row + 1 + self.client.TOP))
+                   .encode())
         self.assertEqual(self.client.menu["title"], "work")
         self.click_menu("이름 바꾸기…")
         self.press(b"\x15", b"m", b"a", b"i", b"n")
@@ -1184,7 +1185,8 @@ class MouseMenuTests(unittest.TestCase):
         result = self.press(b"2", b"\r")
         self.assertEqual((result.action, result.arg),
                          ("rename-session", ("work", "main2")))
-        self.press(("\x1b[<2;3;%dM" % (row + 2)).encode())
+        self.press(("\x1b[<2;3;%dM" % (row + 1 + self.client.TOP))
+                   .encode())
         self.click_menu("세션 삭제…")
         result = self.click_menu("삭제 (실행 중인 것 모두 종료)")
         self.assertEqual((result.action, result.arg),
@@ -1243,8 +1245,8 @@ class MouseMenuTests(unittest.TestCase):
     def test_bar_buttons_new_window_help_detach(self):
         bar = self.client._bar_chunk()
         self.assertIn(b" + ", bar)
-        buttons = dict((b[2], (b, 30)) for b in self.client._bar_buttons
-                       if isinstance(b[2], str))
+        buttons = dict((b[2], (b, 1)) for b in self.client._bar_buttons
+                       if isinstance(b[2], str))  # the bar is the top row
         buttons.update((b[2], (b, 1)) for b in self.client._tab_buttons
                        if isinstance(b[2], str))  # + sits with the tabs
 
@@ -1484,15 +1486,17 @@ class MouseMenuTests(unittest.TestCase):
         index = [r["kind"] for r in client._reverse_rows()].index(
             "reverse-open")
         x = client._area()[0] + 3
-        self.press(("\x1b[<0;%d;%dM" % (x, index + 4)).encode())
+        self.press(("\x1b[<0;%d;%dM" % (x, index + 3 + client.TOP))
+                   .encode())
         self.assertEqual(client.reverse_stage, "provider")  # one click
         client._reverse_chunk()
         x0, _x1 = client._reverse_back_hit
-        self.press(("\x1b[<0;%d;2M" % x0).encode())
+        self.press(("\x1b[<0;%d;%dM" % (x0, 1 + client.TOP)).encode())
         self.assertEqual(client.reverse_stage, "menu")
         client._reverse_chunk()
         self.assertIn("닫기", client._reverse_back_label())
-        self.press(("\x1b[<0;%d;2M" % client._reverse_back_hit[0]).encode())
+        self.press(("\x1b[<0;%d;%dM" % (client._reverse_back_hit[0],
+                                          1 + client.TOP)).encode())
         self.assertFalse(client.reverse_open)
 
     def test_explorer_folder_single_click_and_refresh(self):
@@ -1503,14 +1507,15 @@ class MouseMenuTests(unittest.TestCase):
             client._toggle_explorer()
             client._explorer_chunk()
             names = [e[0] for e in client.explorer_entries]
-            row = names.index("sub") + 3  # tab row + panel title
+            row = names.index("sub") + 2 + client.TOP  # + panel title
             self.press(("\x1b[<0;4;%dM" % row).encode())
             self.assertEqual(client.explorer_path,
                              os.path.realpath(os.path.join(ws, "sub")))
             Path(ws, "sub", "new.txt").write_text("x")
             client._explorer_chunk()
-            self.press(("\x1b[<0;%d;2M"
-                        % client._explorer_refresh_hit[0]).encode())
+            self.press(("\x1b[<0;%d;%dM"
+                        % (client._explorer_refresh_hit[0], 1 + client.TOP))
+                       .encode())
             self.assertIn("new.txt", [e[0] for e in
                                       client.explorer_entries])
 
@@ -1733,10 +1738,12 @@ class WindowTabTests(unittest.TestCase):
         tabs = [b for b in client._tab_buttons if b[2] != "new-window"]
         self.assertEqual([b[2] for b in tabs],
                          [("window", 0), ("window", 1), ("window", 2)])
-        self.assertEqual(tabs[0][0], 2)  # flush left, one cell in
-        # Status row: session after the Hosts/Files toggles, hints right.
+        # One row: Hosts/Files, the session, │, the tabs; hints at the end.
+        session_end = len(" Hosts ▾") + len(" Files ") + len(" demo | shell ")
+        self.assertEqual(tabs[0][0], session_end + 2)  # after the │
         self.assertIn(client.SESSION_STYLE + b" demo | shell ", bar)
-        self.assertTrue(bar.endswith(b"C-b ? help \x1b[0m"))
+        self.assertIn(b"C-b ? help \x1b[0m\x1b[2;1H", bar)  # then the rule
+        self.assertIn(theme.besc(theme.LINE) + "─".encode() * 10, bar)
         x = tabs[2][0] + 1
         click = ("\x1b[<0;%d;1M\x1b[<0;%d;1m" % (x, x)).encode()
         result = client._input(click, {})
@@ -1780,7 +1787,7 @@ class WindowTabTests(unittest.TestCase):
             self.assertEqual(client._area()[0], 28)  # sidebar shown
             client._bar_chunk()
             hosts = [b for b in client._bar_buttons if b[2] == "sidebar"][0]
-            click = ("\x1b[<0;%d;24M" % hosts[0]).encode()
+            click = ("\x1b[<0;%d;1M" % hosts[0]).encode()  # top bar
             client._input(click, {})
             self.assertFalse(Client.sidebar_open)
             self.assertEqual(client._area()[0], 0)  # panes take the width

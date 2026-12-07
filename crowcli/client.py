@@ -28,6 +28,7 @@ from . import theme
 from .vt import DEFAULT_ATTR, Screen, char_width, sgr_for
 
 PREFIX = b"\x02"  # Ctrl-B, like tmux
+RULE = object()  # a sidebar row drawn as a line
 
 HELP_KEYS = [
     ("d", "detach (세션 유지)"),
@@ -390,14 +391,14 @@ class Client(object):
         content = 27 if cols >= 80 else max(16, cols // 3)
         return content, content, content + 1
 
-    TOP = 1  # the window tab bar takes the first row
+    TOP = 2  # the bar (row 1) and the rule under it (row 2)
 
     def _area(self):
         cols, rows = self._winsize()
         _content, _divider, pane_x = self._sidebar_span()
-        # first row: window tabs; last row: the status bar
+        # rows 1-2: the bar and its rule; everything below is panes
         return pane_x, self.TOP, max(1, cols - pane_x), \
-            max(1, rows - 1 - self.TOP)
+            max(1, rows - self.TOP)
 
     def _rects(self):
         panes = dict((p["id"], p) for p in
@@ -492,7 +493,7 @@ class Client(object):
             # Reserve the last row: the outer terminal's scroll region is
             # everything above it, so nothing (scrolling, full-width
             # writes, app redraws) can ever roll over the status bar.
-            region = ("\x1b[%d;%dr" % (1 + Client.TOP, max(1 + Client.TOP, rows - 1))).encode()
+            region = ("\x1b[%d;%dr" % (1 + Client.TOP, max(1 + Client.TOP, rows))).encode()
             if Client._term_active:
                 # Straight back from a window switch: same screen, modes
                 # still on; just wipe the old window's cells.
@@ -800,7 +801,6 @@ class Client(object):
             if tone_style == theme.OK:
                 return "●", theme.OK
             return "● " + status, tone_style
-        lines.append(("", plain, None))
         lines.append((" 세션", heading, None))
         for session in data.get("sessions", []):
             current = session.get("current")
@@ -813,7 +813,7 @@ class Client(object):
                            right, right_style),
                           theme.ACCENT_BOLD if current else plain, action))
         lines.append(("  + 새 세션", action_style, ("new-session", None)))
-        lines.append(("", plain, None))
+        lines.append((RULE, theme.LINE, None))
         lines.append((" 호스트", heading, None))
         for host in data.get("hosts", []):
             state, color = self._host_state(host)
@@ -822,11 +822,11 @@ class Client(object):
                            right_style), plain, ("reverse-host", host)))
         lines.append(("  + 호스트 추가…", action_style, ("add-host", None)))
         keys = data.get("keys", [])
-        lines.append(("", plain, None))
+        lines.append((RULE, theme.LINE, None))
         lines.append((("  SSH 키 관리…", "%d" % len(keys) if keys else "",
                        theme.MUTED), action_style, ("keys", None)))
         items = []
-        for _text, _style, action in lines:
+        for _text, _style, action in lines:  # RULE rows have no action
             if action and (not items or self._action_key(items[-1])
                            != self._action_key(action)):
                 items.append(action)
@@ -848,6 +848,11 @@ class Client(object):
             if picked is not None and action and \
                     self._action_key(action) == picked:
                 style = theme.SELECTED
+            if text is RULE:  # a section break that meets the divider
+                out.append(("\x1b[%d;1H" % (row + 1 + self.TOP)).encode()
+                           + theme.besc(theme.LINE)
+                           + ("─" * content + "┤").encode() + b"\x1b[0m")
+                continue
             right, right_style = "", style
             if isinstance(text, tuple):
                 text, right, right_style = text
@@ -1111,82 +1116,87 @@ class Client(object):
         self._last_bar = self._last_draw
 
     def _bar_chunk(self):
-        """Both bars: window tabs on the first row, status on the last.
-        No save/restore-cursor and no erase-line: the text is padded to
-        full width and the scroll region already guarantees the rows, so
-        repainting is idempotent and flicker-free. Cursor placement is the
-        caller's job (_cursor_chunk)."""
-        return self._tabs_chunk() + self._status_chunk()
+        """The bar on the first row and a rule under it that sets it
+        apart from the panes. No save/restore-cursor and no erase-line:
+        the text is padded to full width and the scroll region already
+        guarantees the rows, so repainting is idempotent and flicker-free.
+        Cursor placement is the caller's job (_cursor_chunk)."""
+        return self._top_bar() + self._rule_chunk()
 
-    def _tabs_chunk(self):
-        """First row: the session's windows as tabs, then + (new window)."""
+    def _top_bar(self):
+        """[Hosts][Files] session │ window tabs + ……… clock · keys."""
         cols, _rows = self._winsize()
-        muted = theme.besc(theme.MUTED)
-        body = [b"\x1b[1;1H", muted, b" "]
-        col = 2  # 1-based column of the next cell
-        buttons = []
-        tabs = self._window_tabs()
-        for index, (label, current) in enumerate(tabs):
-            label_w = self._width(label)
-            if col + label_w + 4 > cols:
-                break
-            if index:
-                body.append(theme.besc(theme.LINE) + "│".encode())
-                col += 1
-            body.append(theme.besc(theme.SELECTED if current
-                                   else theme.TEXT))
-            body.append(label.encode(errors="replace"))
-            buttons.append((col, col + label_w, ("window", index)))
-            col += label_w
-        if self.windows_provider and col + 3 <= cols:
-            body.append(theme.besc(theme.ACCENT) + b" + ")
-            buttons.append((col, col + 3, "new-window"))
-            col += 3
-        body.append(muted + b" " * max(0, cols - col + 1) + b"\x1b[0m")
-        self._tab_buttons = buttons
-        return b"".join(body)
-
-    def _status_chunk(self):
-        """Last row: Hosts / Files toggles, where this session runs, and
-        the clock with the two keys worth remembering."""
-        cols, rows = self._winsize()
         hosts_open = Client.sidebar_open and not self.explorer_open
         hosts = " Hosts ▾" if hosts_open else self.HOSTS_LABEL
         files = " Files ▾" if self.explorer_open else self.FILES_LABEL
-        hosts_w = self._width(hosts)
-        files_w = hosts_w + self._width(files)
-        left, right = self._bar_text(max(0, cols - files_w))
-        if self._width(left) > cols - files_w:
-            left = self._pad(left, max(0, cols - files_w))
-        if files_w + self._width(left) + self._width(right) > cols:
+        left, right = self._bar_text(cols)
+        tabs = self._window_tabs()
+        need = sum(self._width(label) + 1 for label, _ in tabs) + 4
+        fixed = self._width(hosts + files + left) + 1
+        if fixed + need + self._width(right) > cols:
             right = " %s " % time.strftime("%H:%M")
-        left_w, right_w = self._width(left), self._width(right)
-        buttons = [(1, 1 + hosts_w, "sidebar"),
-                   (1 + hosts_w, 1 + files_w, "explorer")]
-        body = [self.SESSION_STYLE, left.encode(errors="replace"),
-                self.BAR_STYLE]
-        col = files_w + left_w
-        if col + right_w <= cols:
-            body.append(b" " * (cols - col - right_w)
-                        + right.encode(errors="replace"))
-            start = cols - right_w + 1  # 1-based column of the hints
+        if fixed + need + self._width(right) > cols:
+            right = ""
+        if self._width(left) > max(0, cols - self._width(hosts + files)):
+            left = self._pad(left, max(0, cols - self._width(hosts + files)))
+
+        body, col = [], 1  # col: 1-based column of the next cell
+        bar = []
+
+        def put(style, text, action=None):
+            nonlocal col
+            width = self._width(text)
+            if col + width - 1 > cols:
+                return False
+            body.append(theme.besc(style) + text.encode(errors="replace"))
+            if action is not None:
+                bar.append((col, col + width, action))
+            col += width
+            return True
+        put(theme.SELECTED if hosts_open else theme.ACCENT, hosts,
+            "sidebar")
+        put(theme.SELECTED if self.explorer_open else theme.ACCENT, files,
+            "explorer")
+        put(theme.ACCENT_BOLD, left)
+        tab_hits = []
+        limit = cols - self._width(right)
+        if tabs and col + 1 <= limit:
+            put(theme.LINE, "│")
+        for index, (label, current) in enumerate(tabs):
+            if col + self._width(label) + 3 > limit:
+                break
+            if index:
+                put(theme.LINE, "│")
+            start = col
+            put(theme.SELECTED if current else theme.TEXT, label)
+            tab_hits.append((start, col, ("window", index)))
+        if self.windows_provider and col + 3 <= limit + 1:
+            tab_hits.append((col, col + 3, "new-window"))
+            put(theme.ACCENT, " + ")
+        body.append(theme.besc(theme.MUTED)
+                    + b" " * max(0, cols - col + 1 - self._width(right)))
+        if right and col + self._width(right) - 1 <= cols:
+            start = cols - self._width(right) + 1
+            body.append(right.encode(errors="replace"))
             for word, action in (("C-b d detach", "detach"),
                                  ("C-b ? help", "help")):
                 if word in right:
                     x0 = start + self._width(right[:right.index(word)])
-                    buttons.append((x0, x0 + self._width(word), action))
-        else:
-            body.append(b" " * max(0, cols - col))
-        self._bar_buttons = buttons
+                    bar.append((x0, x0 + self._width(word), action))
+        self._bar_buttons = bar
+        self._tab_buttons = tab_hits
+        return b"\x1b[1;1H" + b"".join(body) + b"\x1b[0m"
 
-        def button(label, on):
-            style = self.BUTTON_ON_STYLE if on else self.BUTTON_STYLE
-            return style + label.encode()
-        return (("\x1b[%d;1H" % rows).encode()
-                + button(hosts, hosts_open)
-                + button(files, self.explorer_open)
-                + b"".join(body)
-                + b"\x1b[0m")
+    def _rule_chunk(self):
+        """Row 2: a full-width line; it meets the sidebar's divider."""
+        cols, _rows = self._winsize()
+        line = ["─"] * cols
+        if Client.sidebar_open and not self.explorer_open:
+            divider = self._sidebar_span()[1]
+            if 0 <= divider < cols:
+                line[divider] = "┬"
+        return (b"\x1b[2;1H" + theme.besc(theme.LINE)
+                + "".join(line).encode() + b"\x1b[0m")
 
     def _cursor_chunk(self, rects):
         """Outer modes + real cursor position follow the active pane."""
@@ -1331,7 +1341,7 @@ class Client(object):
                 rects = self._rects()
                 self._apply_sizes(rects)
                 _, rows = self._winsize()
-                out.write(("\x1b[%d;%dr" % (1 + Client.TOP, max(1 + Client.TOP, rows - 1))).encode())
+                out.write(("\x1b[%d;%dr" % (1 + Client.TOP, max(1 + Client.TOP, rows))).encode())
                 out.flush()
                 self._render(out, rects, force=True)
             if self._help_animating() or self._form_animating():
@@ -1857,8 +1867,8 @@ class Client(object):
             self._focus_dirty = True
             return
         _, rows = self._winsize()
-        if gy >= rows or gy <= self.TOP:  # status bar / window tabs
-            hits = self._bar_buttons if gy >= rows else self._tab_buttons
+        if gy <= self.TOP:  # the bar (and the rule under it)
+            hits = self._bar_buttons + self._tab_buttons
             if final == b"M" and button & ~24 == 2:
                 for x0, x1, action in hits:
                     if x0 <= gx < x1 and action[0] == "window":

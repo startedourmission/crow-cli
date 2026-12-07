@@ -130,10 +130,10 @@ class CliTests(unittest.TestCase):
         self.assertIn("세션".encode(), out)
         self.assertIn("호스트".encode(), out)
         self.assertIn(theme.besc(theme.OK) + "●".encode(), out)  # running
-        # The first and last rows are reserved on the outer terminal
-        # (scroll region 2-23) and the bars are repainted while typing,
+        # The bar and its rule hold rows 1-2 on the outer terminal
+        # (scroll region 3-24) and the bar is repainted while typing,
         # not just once at attach.
-        self.assertIn(b"\x1b[2;23r", out)
+        self.assertIn(b"\x1b[3;24r", out)
         self.assertGreaterEqual(out.count(b" 0 win0 "), 4)
 
     def test_window_switch_prefix(self):
