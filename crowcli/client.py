@@ -827,20 +827,22 @@ class Client(object):
         for number, (title, group) in enumerate(groups):
             if number:
                 section_end()
-            lines.append((title, heading, None))
+            if title == " 로컬 세션":  # its + makes a new one
+                lines.append(((title, "+", action_style), heading,
+                              ("new-session", None)))
+            else:
+                lines.append((title, heading, None))
             for session in group:
                 session_line(session)
-            if title == " 로컬 세션":
-                lines.append(("  + 새 세션", action_style,
-                              ("new-session", None)))
         # Hosts and keys sit at the bottom, apart from the sessions.
-        bottom = [(RULE, theme.LINE, None), (" 호스트", heading, None)]
+        bottom = [(RULE, theme.LINE, None),
+                  ((" 호스트", "+", action_style), heading,
+                   ("add-host", None))]
         for host in data.get("hosts", []):
             state, color = self._host_state(host)
             right, right_style = mark(state, tone.get(color, theme.MUTED))
             bottom.append((("  " + host.get("name", "?"), right,
                             right_style), plain, ("reverse-host", host)))
-        bottom.append(("  + 호스트 추가…", action_style, ("add-host", None)))
         keys = data.get("keys", [])
         bottom += [("", plain, None), (RULE, theme.LINE, None),
                    (("  SSH 키 관리…", "%d" % len(keys) if keys else "",
@@ -898,9 +900,17 @@ class Client(object):
                 self._sidebar_rows.append((row, action))
         return b"".join(out)
 
-    def _sidebar_click(self, gy):
+    # Section titles carry these actions as a + at their right end: only
+    # the + answers a click, so a click near the list never adds anything.
+    PLUS_ACTIONS = ("new-session", "add-host")
+
+    def _sidebar_click(self, gy, gx=None):
         for row, action in self._sidebar_rows:
             if row == gy - 1 - self.TOP:
+                if action[0] in self.PLUS_ACTIONS and gx is not None:
+                    plus = self._sidebar_span()[0] - 1  # 1-based column
+                    if not plus - 1 <= gx <= plus + 1:
+                        return None
                 return self._sidebar_activate(action)
         return None
 
@@ -1138,28 +1148,35 @@ class Client(object):
                     chunks.append(b"\x1b[0m")
             runtime.screen.mark_clean()
         panes_drawn = bool(chunks)
-        chunks = [b"".join(chunks)]
-        chunks.append(self._sidebar_chunk())
-        chunks.append(self._borders(rects))
-        if self.explorer_open:
-            chunks.append(self._explorer_chunk())
-        if self.reverse_open:
-            chunks.append(self._reverse_chunk())
-        chunks.append(self._bar_chunk())
-        if self.help_open:
-            chunks.append(self._help_chunk())
-        if self.form is not None:
-            chunks.append(self._form_chunk())
-        if self.menu is not None:
-            chunks.append(self._menu_chunk())
-        chunks.append(self._cursor_chunk(rects))
-        chrome = b"".join(chunks[1:])
-        # The idle refresh (clock, connection states) repaints the same
-        # chrome over and over; send it only when something changed.
-        if force or panes_drawn or chrome != self._last_chrome:
-            out.write(b"".join(chunks))
+        # The frame around the panes (sidebar, borders, bars) lies outside
+        # every pane rect, so pane output never covers it: each part is
+        # sent only when it changed. Resending all of it (~8 KB) on every
+        # keystroke and spinner tick kept Terminal.app redrawing the whole
+        # window, which is where its crashes happen. Popups lie over the
+        # panes, so they go out again whenever panes were drawn.
+        frame = [("sidebar", self._sidebar_chunk()),
+                 ("borders", self._borders(rects)),
+                 ("explorer", self._explorer_chunk()
+                  if self.explorer_open else b""),
+                 ("bar", self._bar_chunk())]
+        overlays = [self._reverse_chunk() if self.reverse_open else b"",
+                    self._help_chunk() if self.help_open else b"",
+                    self._form_chunk() if self.form is not None else b"",
+                    self._menu_chunk() if self.menu is not None else b""]
+        last = self._last_chrome or {}
+        sent = [b"".join(chunks)]
+        for name, data in frame:
+            if force or last.get(name) != data:
+                sent.append(data)
+        overlay = b"".join(overlays)
+        if force or panes_drawn or last.get("overlay") != overlay:
+            sent.append(overlay)
+        cursor = self._cursor_chunk(rects)
+        if len(sent) > 1 or panes_drawn or last.get("cursor") != cursor:
+            sent.append(cursor)
+            out.write(b"".join(sent))
             out.flush()
-            self._last_chrome = chrome
+        self._last_chrome = dict(frame, overlay=overlay, cursor=cursor)
         self._last_draw = time.time()
         self._last_bar = self._last_draw
 
@@ -2022,7 +2039,7 @@ class Client(object):
                 self._focus_dirty = True
                 return
             if final == b"M" and button not in (64, 65):
-                result = self._sidebar_click(gy)
+                result = self._sidebar_click(gy, gx)
                 if result is not None:
                     self._explorer_result = result
                 else:
@@ -2529,7 +2546,8 @@ class Client(object):
                  len(menu["items"])) if menu is not None else None,
                 bool(self.help_open),
                 self.form.get("kind") if self.form is not None else None,
-                self._reverse_visible() if self.reverse_open else 0)
+                self._reverse_visible() if self.reverse_open else 0,
+                bool(self.explorer_open), bool(Client.sidebar_open))
 
     def _reverse_visible(self, rows=None):
         """Rows the panel lists: its content, capped by the screen."""
@@ -2579,7 +2597,7 @@ class Client(object):
                 self._history["provider"],
                 (self._pending_host or {}).get("name", "호스트"))
         elif not self._pending_host and not self._pending_local:
-            subtitle = " 왼쪽 탭에서 '+ 호스트 추가…'를 먼저 눌러주세요"
+            subtitle = " 왼쪽 목록 '호스트' 옆 +를 먼저 눌러주세요"
         else:
             target = "로컬 샌드박스" if self._pending_local else \
                 (self._pending_host or {}).get("name", "호스트")

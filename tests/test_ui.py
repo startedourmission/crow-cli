@@ -94,8 +94,8 @@ class UiTests(unittest.TestCase):
         self.attach([
             (b"\x02$", 0.5),             # rename popup (prefilled "demo")
             (b"\x15renamed\r", 1.5),     # in place, no plain prompt
-            (b"\x02h", 0.5),             # sidebar: + 호스트 추가…
-            (b"k", 0.2), (b"k", 0.2),    # + 새 세션 → spare
+            (b"\x02h", 0.5),             # sidebar: 호스트 +
+            (b"k", 0.2),                 # → spare
             (b"k", 0.2),                 # → other
             (b"d", 0.3), (b"y", 1.5),    # delete "other" after confirm
             (b"\x02d", 1.0),
@@ -892,7 +892,7 @@ class SidebarKeyboardTests(unittest.TestCase):
         self.assertTrue(client.sidebar_focus)
         self.assertEqual(self.highlighted(client), ["mac"])
         self.press(client, b"j", b"j")
-        self.assertEqual(self.highlighted(client), ["+ 호스트 추가…"])
+        self.assertEqual(self.highlighted(client), ["SSH 키 관리…"])
         self.press(client, b"\x1b[A")
         self.assertEqual(self.highlighted(client)[0], "집")
         self.assertIn("Esc 나가기", client._bar_text()[1])
@@ -937,8 +937,8 @@ class SidebarKeyboardTests(unittest.TestCase):
         self.press(client, b"a")
         self.assertIsNone(client.form["edit"])
         client._close_host_form()
-        self.press(client, b"k")  # wraps up into the session list
-        self.assertEqual(self.highlighted(client), ["+ 새 세션"])
+        self.press(client, b"k")  # up onto the hosts title and its +
+        self.assertEqual(self.highlighted(client), ["호스트"])
         result = self.press(client, b"k", b"\r")
         self.assertEqual(result.action, "switch-session")
         self.assertEqual(result.arg, "work")
@@ -949,7 +949,9 @@ class SidebarKeyboardTests(unittest.TestCase):
     def test_new_session_item_uses_active_folder(self):
         client = self.make_client()
         client.explorer_root_provider = lambda _pane: "/tmp/proj"
-        self.press(client, b"\x02", b"h", b"k")
+        # mac -> 호스트 + -> work -> main -> 로컬 세션 +
+        self.press(client, b"\x02", b"h", b"k", b"k", b"k", b"k")
+        self.assertEqual(self.highlighted(client), ["로컬 세션"])
         result = self.press(client, b"\r")
         self.assertEqual(result.action, "new-session")
         self.assertEqual(result.arg, "/tmp/proj")
@@ -980,7 +982,23 @@ class SidebarKeyboardTests(unittest.TestCase):
         self.hosts.pop()
         client._sidebar_at = 0.0
         client._refresh_sidebar()
-        self.assertEqual(self.highlighted(client)[0], "+ 호스트 추가…")
+        self.assertEqual(self.highlighted(client)[0], "SSH 키 관리…")
+
+    def test_plus_on_a_title_is_the_only_click_target(self):
+        client = self.make_client()
+        client._sidebar_chunk()
+        row = next(r for r, a in client._sidebar_rows
+                   if a[0] == "new-session") + 1 + client.TOP
+        content = client._sidebar_span()[0]
+        self.assertIsNone(client._sidebar_click(row, 3))  # on the title
+        result = client._sidebar_click(row, content - 1)  # on the +
+        self.assertEqual(result.action, "new-session")
+        host_row = next(r for r, a in client._sidebar_rows
+                        if a[0] == "add-host") + 1 + client.TOP
+        self.assertIsNone(client._sidebar_click(host_row, 4))
+        self.assertIsNone(client.form)
+        client._sidebar_click(host_row, content - 1)
+        self.assertIsNotNone(client.form)  # the add-host form
 
     def test_pane_click_leaves_sidebar(self):
         client = self.make_client()

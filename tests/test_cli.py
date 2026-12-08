@@ -131,10 +131,44 @@ class CliTests(unittest.TestCase):
         self.assertIn("호스트".encode(), out)
         self.assertIn(theme.besc(theme.OK) + "●".encode(), out)  # running
         # The bar and its rule hold rows 1-2 on the outer terminal
-        # (scroll region 3-23, row 24 is the closing rule) and the bar is repainted while typing,
-        # not just once at attach.
+        # (scroll region 3-23, row 24 is the closing rule). Typing alone
+        # doesn't resend the bar (see test_a_keystroke_resends_only...).
         self.assertIn(b"\x1b[3;23r", out)
-        self.assertGreaterEqual(out.count(b" 0 win0 "), 4)
+
+    def test_a_keystroke_resends_only_what_changed(self):
+        # The sidebar, borders and bars don't change while typing: sending
+        # them again on every key kept Terminal.app redrawing the whole
+        # window (where its crashes happen).
+        self.cli("new", "-d", "-s", "demo", "--", "exec /bin/sh")
+        master, slave = pty.openpty()
+        import fcntl
+        fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", 40, 120, 0, 0))
+        proc = subprocess.Popen([CROW, "attach", "-t", "demo"],
+                                stdin=slave, stdout=slave, stderr=slave,
+                                env=self.env)
+        os.close(slave)
+
+        def drain(wait):
+            got = 0
+            end = time.time() + wait
+            while time.time() < end:
+                if select.select([master], [], [], 0.05)[0]:
+                    try:
+                        got += len(os.read(master, 65536))
+                    except OSError:
+                        break
+            return got
+        drain(2.0)
+        sizes = []
+        for key in b"abcde":
+            os.write(master, bytes([key]))
+            sizes.append(drain(0.3))
+        os.write(master, b"\x15\x02d")
+        drain(1.0)
+        proc.wait(timeout=10)
+        os.close(master)
+        self.assertLess(max(sizes), 1000, sizes)
 
     def test_window_switch_prefix(self):
         self.cli("new", "-d", "-s", "demo", "--", "exec /bin/sh")
