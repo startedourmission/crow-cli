@@ -748,52 +748,6 @@ class Client(object):
         except Exception:
             pass
 
-    def _host_state(self, host):
-        address = host.get("address") or host.get("name") or ""
-        state = self._host_status.get(address)
-        now = time.time()
-        if state is None or (now - state["at"] > 30
-                             and address not in self._probes_running):
-            self._start_probe(host)
-            if state is None:
-                return "확인 중", "33"
-        age = now - state["at"]
-        if address in self._probes_running and state["state"] == "…":
-            return "확인 중", "33"
-        return state["state"], state["color"]
-
-    def _start_probe(self, host):
-        address = host.get("address") or host.get("name") or ""
-        if not address or address in self._probes_running:
-            return
-        self._probes_running.add(address)
-        previous = self._host_status.get(address)
-        if previous is None:
-            self._host_status[address] = {"state": "…", "color": "33",
-                                          "at": time.time()}
-
-        def probe():
-            args = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
-            if host.get("port"):
-                args += ["-p", str(host["port"])]
-            if host.get("identity"):
-                args += ["-i", os.path.expanduser(host["identity"])]
-            args += [address, "true"]
-            try:
-                done = subprocess.run(args, capture_output=True, text=True,
-                                      timeout=8, stdin=subprocess.DEVNULL)
-                code, stderr = done.returncode, done.stderr or ""
-            except Exception as error:  # ssh missing, timeout, ...
-                code, stderr = 1, str(error)
-            self._host_status[address] = {
-                "state": "연결됨" if code == 0
-                         else self.classify_probe_error(stderr),
-                "color": "32" if code == 0 else "31", "at": time.time()}
-            self._probes_running.discard(address)
-            self._probe_dirty = True
-
-        threading.Thread(target=probe, daemon=True).start()
-
     # Class-wide: survives the new Client run_attach builds on every
     # window / session switch.
     sidebar_open = True
@@ -886,11 +840,13 @@ class Client(object):
         bottom = [(RULE, theme.LINE, None),
                   ((" 호스트", "+", action_style), heading,
                    ("add-host", None))]
+        # No connection state on hosts: finding it meant opening another
+        # ssh connection every 30 s, and a server that caps connections
+        # per address then showed a host in use as 실패 (거부). Sessions
+        # carry the state that matters.
         for host in data.get("hosts", []):
-            state, color = self._host_state(host)
-            right, right_style = mark(state, tone.get(color, theme.MUTED))
-            bottom.append((("  " + host.get("name", "?"), right,
-                            right_style), plain, ("reverse-host", host)))
+            bottom.append(("  " + host.get("name", "?"), plain,
+                           ("reverse-host", host)))
         keys = data.get("keys", [])
         bottom += [("", plain, None), (RULE, theme.LINE, None),
                    (("  SSH 키 관리…", "%d" % len(keys) if keys else "",

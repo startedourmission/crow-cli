@@ -458,6 +458,106 @@ class RemotePathTests(unittest.TestCase):
 
 
 
+class TunnelMasterTests(unittest.TestCase):
+    """Every tunnel to a server rides one master ssh connection: servers
+    that cap connections per address turned most per-pane tunnels away."""
+
+    FAKE_SSH = """#!/bin/sh
+echo "$*" >> "$CROW_FAKE_LOG"
+case " $* " in
+  *" -M "*)  # master: the control socket appears once logged in
+    while [ "$1" != "-S" ]; do shift; done
+    touch "$2"; exec sleep 30 ;;
+  *" -O forward "*)
+    case " $* " in *" -L "*)
+      for a in "$@"; do case "$a" in *.sock:*) touch "${a%%:*}";; esac; done;;
+    esac
+    exit 0 ;;
+  *" -O cancel "*) exit 0 ;;
+esac
+exit 1
+"""
+
+    def setUp(self):
+        from crowcli import cli
+        self.cli = cli
+        self.dir = tempfile.mkdtemp(prefix="cfs-", dir="/tmp")
+        fake = Path(self.dir, "ssh")
+        fake.write_text(self.FAKE_SSH)
+        fake.chmod(0o755)
+        self.log = Path(self.dir, "log")
+        self.saved = dict(os.environ)
+        os.environ.update(PATH=self.dir + ":" + os.environ["PATH"],
+                          CROW_FAKE_LOG=str(self.log),
+                          CROWCLI_HOME=self.dir)
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        self.cli.stop_masters()
+        os.environ.clear()
+        os.environ.update(self.saved)
+
+    def calls(self, word):
+        return [l for l in self.log.read_text().splitlines() if word in l]
+
+    def test_one_master_carries_every_tunnel(self):
+        cli = self.cli
+        record = {"address": "u@h", "port": 2222}
+        sock = os.path.join(self.dir, "p1.sock")
+        pane = cli.open_tunnel(cli.ssh_tunnel_args(
+            record, ["-L", sock + ":/remote/p1.sock"]))
+        bridge = cli.open_tunnel(cli.ssh_tunnel_args(
+            record, ["-R", "127.0.0.1:50000:127.0.0.1:40000"]))
+        self.assertIsNone(pane.poll())
+        self.assertIsNone(bridge.poll())
+        self.assertTrue(os.path.exists(sock))
+        self.assertEqual(len(self.calls(" -M ")), 1)  # one connection
+        self.assertEqual(len(self.calls("-O forward")), 2)
+        self.assertIn("-p 2222", self.calls(" -M ")[0])
+        self.assertNotIn("ExitOnForwardFailure", self.calls(" -M ")[0])
+        # quick commands reuse it too
+        self.assertIn("ControlMaster=no", " ".join(
+            cli.master_options(record)))
+        pane.terminate()
+        self.assertEqual(len(self.calls("-O cancel")), 1)
+        self.assertEqual(pane.poll(), 255)
+        self.assertIsNone(bridge.poll())
+        cli.stop_masters()  # crow exits: the connection goes
+        time.sleep(0.2)
+        self.assertIsNotNone(bridge.poll())
+        self.assertEqual(cli.master_options(record), [])
+
+    def test_a_later_crow_reuses_the_open_connection(self):
+        # Re-attach = a new crow process: it adopts the master the last
+        # one left, with no new login (a server may refuse new ones).
+        cli = self.cli
+        record = {"address": "u@h"}
+        first = cli.open_tunnel(cli.ssh_tunnel_args(
+            record, ["-R", "127.0.0.1:50000:127.0.0.1:40000"]))
+        self.assertIsNone(first.poll())
+        left = dict(cli.MASTERS)
+        cli.MASTERS.clear()  # as seen from the next crow process
+        self.addCleanup(lambda: [p.terminate() for p in left.values()])
+        Path(self.dir, "ssh").write_text(self.FAKE_SSH.replace(
+            '*" -O cancel "*) exit 0 ;;',
+            '*" -O cancel "*) exit 0 ;;\n  *" -O check "*) exit 0 ;;'))
+        again = cli.open_tunnel(cli.ssh_tunnel_args(
+            record, ["-R", "127.0.0.1:50001:127.0.0.1:40000"]))
+        self.assertIsNone(again.poll())
+        self.assertEqual(len(self.calls(" -M ")), 1)  # still one login
+        self.assertTrue(cli.master_options(record))
+
+    def test_a_refused_login_says_why(self):
+        cli = self.cli
+        Path(self.dir, "ssh").write_text(
+            "#!/bin/sh\necho 'Connection reset by 10.0.0.1 port 22' >&2\n"
+            "exit 255\n")
+        tunnel = cli.open_tunnel(cli.ssh_tunnel_args(
+            {"address": "u@h"}, ["-R", "127.0.0.1:1:127.0.0.1:2"]))
+        self.assertEqual(tunnel.poll(), 255)
+        self.assertIn("Connection reset", cli.tunnel_error(tunnel))
+
+
 class RemoteForwardTests(unittest.TestCase):
     """Remote reverse panes: one -R per bridge port, one -L per pane,
     kept across re-attaches and closed when their pane is gone."""
@@ -490,6 +590,7 @@ class RemoteForwardTests(unittest.TestCase):
         def popen(args, **_kwargs):
             proc = mock.Mock()
             proc.poll.return_value = None
+            proc.crow_started = time.time()
             proc.args = args
             if "-L" in args:
                 Path(args[args.index("-L") + 1].split(":")[0]).touch()
@@ -500,7 +601,7 @@ class RemoteForwardTests(unittest.TestCase):
                 mock.patch.object(cli, "ensure_bridge",
                                   return_value={"port": 40000,
                                                 "token": "t"}), \
-                mock.patch.object(cli.subprocess, "Popen", popen):
+                mock.patch.object(cli, "open_tunnel", popen):
             cli.ensure_reverse_forwards(Reg(), session, forwards)
             self.assertEqual(sorted(k[0] for k in forwards),
                              ["bridge", "pane", "pane", "pane"])
@@ -552,6 +653,7 @@ class RemoteForwardTests(unittest.TestCase):
         def popen(args, **_kwargs):
             proc = mock.Mock()
             proc.poll.return_value = None
+            proc.crow_started = time.time()
             proc.args = args
             procs.append(proc)
             return proc
@@ -560,7 +662,7 @@ class RemoteForwardTests(unittest.TestCase):
                 mock.patch.object(cli, "ensure_bridge",
                                   return_value={"port": 40001,
                                                 "token": "t"}), \
-                mock.patch.object(cli.subprocess, "Popen", popen):
+                mock.patch.object(cli, "open_tunnel", popen):
             self.assertIsNone(cli.reverse_tunnel_state(reverse, forwards))
             cli.ensure_reverse_forwards(Reg(), local, forwards)
             self.assertEqual([k[0] for k in forwards], ["bridge"])
@@ -695,6 +797,7 @@ class BridgeWatchTests(unittest.TestCase):
         def popen(args, **_kwargs):
             proc = mock.Mock()
             proc.poll.return_value = None
+            proc.crow_started = time.time()
             procs.append(proc)
             return proc
         forwards = {}
@@ -704,7 +807,7 @@ class BridgeWatchTests(unittest.TestCase):
                                   return_value={"port": 40002,
                                                 "token": "tok"}), \
                 mock.patch.object(cli, "clear_stale_remote_port") as clear, \
-                mock.patch.object(cli.subprocess, "Popen", popen):
+                mock.patch.object(cli, "open_tunnel", popen):
             cli.keep_bridge_tunnels(forwards)
             self.assertEqual(len(procs), 1)
             cli.keep_bridge_tunnels(forwards)  # alive: left alone

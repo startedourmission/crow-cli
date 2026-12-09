@@ -614,11 +614,9 @@ class FailureDisplayTests(unittest.TestCase):
                               "status": "연결 실패", "current": False}],
                 "hosts": [{"name": "mac", "address": "u@bad"}]},
             notice_provider=lambda: "리버스 시작 실패: 인증 오류")
-        client._host_status["u@bad"] = {
-            "state": "연결 실패 (인증 오류)", "color": "31",
-            "at": time.time()}
         out = client._sidebar_chunk()
-        self.assertIn("실패 (인증 오류)".encode(), out)
+        self.assertIn("✗ 실패".encode(), out)  # the session's state
+        self.assertNotIn("확인 중".encode(), out)  # hosts carry none
         # No red block in the sidebar: a failure is one red line in the
         # closing rule, for a few seconds.
         self.assertNotIn(theme.besc(theme.ALERT), out)
@@ -628,9 +626,8 @@ class FailureDisplayTests(unittest.TestCase):
                       rule)
         client._notice_seen = (client._notice_seen[0], time.time() - 60)
         self.assertNotIn("리버스 시작 실패".encode(), client._rule_chunk())
-        # A failed host is red text on the normal sidebar, not a red block.
-        state_row = re.search("\x1b\\[([\\d;]*)m✗ 실패 \\(인증".encode(),
-                              out)
+        # A failed session is red text on the normal sidebar.
+        state_row = re.search("\x1b\\[([\\d;]*)m✗ 실패".encode(), out)
         self.assertEqual(state_row.group(1), theme.ERR.encode())
 
 
@@ -903,7 +900,6 @@ class SidebarKeyboardTests(unittest.TestCase):
             host_form={"keys": lambda: [], "derive": lambda a: a,
                        "save": None, "delete": None})
         client._winsize = lambda: (100, 30)
-        client._host_state = lambda host: ("연결됨", "32")
         client._toggle_reverse = lambda: setattr(
             client, "reverse_open", not client.reverse_open)
         client._refresh_sidebar()

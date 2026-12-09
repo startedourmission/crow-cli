@@ -242,7 +242,9 @@ def remote_exec(host, argv, check=True, timeout=30, stdin_data=None):
     # stays attached until its stdin closes, so a tty stdin hangs here.
     stdin = {"input": stdin_data} if stdin_data is not None \
         else {"stdin": subprocess.DEVNULL}
-    return subprocess.run(ssh_base(host) + [command], check=check,
+    ssh = ssh_base(host)
+    ssh[1:1] = master_options(host)  # no new login while crow has one
+    return subprocess.run(ssh + [command], check=check,
                           timeout=timeout, capture_output=True, text=True,
                           **stdin)
 
@@ -468,14 +470,185 @@ def clear_stale_remote_port(record, port, token):
     return out.strip()
 
 
+# One ssh connection per server carries every tunnel crow keeps to it.
+# A tunnel per pane meant two connections per reverse pane, and servers
+# that cap connections per address (or penalise bursts) turned most of
+# them away: "Connection reset". The master outlives crow (detach and
+# re-attach, a new crow) so opening a session again needs no new login:
+# a server that turns new logins away still shows what it already runs.
+# Tunnels are added to it and cancelled with -O.
+MASTERS = {}  # control socket path -> the master ssh process we started
+MASTER_LOCK = threading.RLock()
+
+
+class TunnelError(Exception):
+    pass
+
+
+def _tunnel_parts(args):
+    """(ssh options, forward options, address) of ssh_tunnel_args."""
+    options, forwards, index = [], [], 1
+    while index < len(args) - 1:
+        arg = args[index]
+        if arg in ("-L", "-R"):
+            forwards += [arg, args[index + 1]]
+            index += 2
+        elif arg in ("-p", "-i", "-o"):
+            if not args[index + 1].startswith("ExitOnForwardFailure"):
+                options += [arg, args[index + 1]]  # not for a master
+            index += 2
+        else:
+            index += 1  # -N
+    return options, forwards, args[-1]
+
+
+def control_path(address, options):
+    key = json.dumps([address, options], sort_keys=True).encode()
+    return os.path.join(registry_mod.home(), "mux",
+                        hashlib.sha1(key).hexdigest()[:12])
+
+
+def master_alive(path, address):
+    """A master answers on its control socket (ours or an earlier
+    crow's)."""
+    proc = MASTERS.get(path)
+    if proc is not None:
+        return proc.poll() is None and os.path.exists(path)
+    if not os.path.exists(path):
+        return False
+    try:
+        return subprocess.run(
+            ["ssh", "-S", path, "-O", "check", address],
+            stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ensure_master(address, options):
+    """The control socket of a live master connection to the server,
+    opened if needed. Raises TunnelError with ssh's reason."""
+    path = control_path(address, options)
+    with MASTER_LOCK:
+        if master_alive(path, address):
+            return path
+        proc = MASTERS.pop(path, None)
+        if proc is not None:
+            proc.terminate()
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        if os.path.exists(path):
+            os.unlink(path)  # left by a master that is gone
+        errors = tempfile.TemporaryFile()
+        proc = subprocess.Popen(
+            ["ssh", "-N", "-M", "-S", path, "-o", "ControlPersist=no",
+             "-o", "ServerAliveCountMax=3"] + options + [address],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=errors, start_new_session=True)  # outlives crow
+        proc.crow_errors = errors
+        MASTERS[path] = proc
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                MASTERS.pop(path, None)
+                raise TunnelError(tunnel_error(proc) or "ssh 연결 실패")
+            if os.path.exists(path):  # made once the login is done
+                return path
+            time.sleep(0.05)
+        proc.terminate()
+        MASTERS.pop(path, None)
+        raise TunnelError("ssh 연결 시간 초과")
+
+
+def stop_masters():
+    """End the masters this crow started (tests; crow itself keeps them
+    for the next attach)."""
+    with MASTER_LOCK:
+        for path, proc in list(MASTERS.items()):
+            proc.terminate()
+            MASTERS.pop(path, None)
+
+
+def master_options(host):
+    """ssh options that reuse crow's open connection to `host`, if any
+    (a quick command then needs no new login); none otherwise."""
+    record = host_record(host)
+    options = _tunnel_parts(ssh_tunnel_args(record, []))[0]
+    path = control_path(record["address"], options)
+    if not master_alive(path, record["address"]):
+        return []
+    return ["-o", "ControlPath=" + path, "-o", "ControlMaster=no"]
+
+
+class Tunnel(object):
+    """One -L/-R forward carried by a master connection. Looks like the
+    process a tunnel used to be: poll() is None while it is up."""
+
+    def __init__(self, address, path, forward, master, errors, ok):
+        self.address, self.path, self.forward = address, path, forward
+        self.master, self.crow_errors, self.ok = master, errors, ok
+        self.crow_started = time.time()
+        self.cancelled = False
+
+    _checked = (0.0, True)  # (when, alive) for a master we didn't start
+
+    def poll(self):
+        if not self.ok or self.cancelled:
+            return 255
+        if self.master is not None:
+            code = self.master.poll()
+            return None if code is None else (code or 255)
+        when, alive = self._checked
+        if time.time() - when > 3:  # polled often: ask now and then
+            alive = master_alive(self.path, self.address)
+            self._checked = (time.time(), alive)
+        return None if alive else 255
+
+    def terminate(self):
+        if self.ok and not self.cancelled and self.poll() is None:
+            try:
+                subprocess.run(["ssh", "-S", self.path, "-O", "cancel"]
+                               + self.forward + [self.address],
+                               stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        self.cancelled = True
+
+    def wait(self, timeout=None):
+        return self.poll()
+
+
 def open_tunnel(args):
+    """Add the -L/-R forward of ssh_tunnel_args `args` to the master
+    connection of its server (opening that if needed)."""
+    options, forward, address = _tunnel_parts(args)
     # ssh's complaints go to a small temp file, so a failure can say why.
     errors = tempfile.TemporaryFile()
-    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=errors)
-    proc.crow_started = time.time()
-    proc.crow_errors = errors
-    return proc
+    try:
+        path = ensure_master(address, options)
+    except TunnelError as error:
+        errors.write(str(error).encode())
+        return Tunnel(address, None, forward, None, errors, False)
+    for attempt in (0, 1):
+        try:
+            done = subprocess.run(
+                ["ssh", "-S", path, "-O", "forward"] + forward + [address],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as error:
+            errors.write(str(error).encode())
+            return Tunnel(address, path, forward, MASTERS.get(path),
+                          errors, False)
+        if done.returncode == 0:
+            return Tunnel(address, path, forward, MASTERS.get(path), errors,
+                          True)
+        if attempt == 0:
+            # A forward this master still holds (a cancel that never
+            # arrived): drop it and ask again.
+            subprocess.run(["ssh", "-S", path, "-O", "cancel"] + forward
+                           + [address], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=5)
+    errors.write(done.stderr or b"")
+    return Tunnel(address, path, forward, MASTERS.get(path), errors, False)
 
 
 def tunnel_error(proc):
