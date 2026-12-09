@@ -199,6 +199,40 @@ class ReverseLocalTests(unittest.TestCase):
         self.assertEqual(session_where({"kind": "local", "windows": []}, {}),
                          {})
 
+    def test_change_provider_restarts_agent_with_another_one(self):
+        from unittest import mock
+        from crowcli import cli
+        started, stopped = [], []
+        meta = {"client_root": os.path.realpath(self.ws.name),
+                "provider": "claude", "remote_host": "me@box",
+                "bridge_remote_port": 50001, "session_id": "old-chat"}
+        window = {"meta": dict(meta), "layout": {"leaf": "p"},
+                  "panes": [{"id": "p", "meta": dict(meta)}]}
+
+        class Reg(object):
+            data = {"client_id": "c"}
+        with mock.patch.object(cli, "start_reverse_pane",
+                               lambda win, pane, cid: started.append(
+                                   dict(pane["meta"]))), \
+                mock.patch.object(cli, "stop_pane",
+                                  lambda win, pane: stopped.append(
+                                      pane["id"])):
+            pane = cli.change_reverse_folder(Reg(), window, "p",
+                                             provider="codex")
+            self.assertIsNone(cli.change_reverse_folder(
+                Reg(), window, pane["id"], provider="codex"))  # no-op
+            with self.assertRaises(ValueError):
+                cli.change_reverse_folder(Reg(), window, pane["id"],
+                                          provider="nope")
+        self.assertEqual(started[0]["provider"], "codex")
+        self.assertNotIn("session_id", started[0])  # a new conversation
+        self.assertEqual(started[0]["client_root"], meta["client_root"])
+        self.assertEqual(started[0]["bridge_remote_port"], 50001)  # same
+        self.assertEqual(stopped, ["p"])
+        self.assertNotEqual(pane["id"], "p")
+        self.assertEqual(window["layout"], {"leaf": pane["id"]})
+        self.assertEqual(window["meta"]["provider"], "codex")
+
     def test_change_folder_restarts_agent_in_new_folder(self):
         from unittest import mock
         from crowcli import cli, registry

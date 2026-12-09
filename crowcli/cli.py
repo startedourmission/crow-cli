@@ -1027,16 +1027,23 @@ def run_attach(name):
                     except EOFError:
                         pass
                 continue
-            if result.action == "reverse-folder":
-                pane_id, new_root = result.arg
+            if result.action in ("reverse-folder", "reverse-provider"):
+                pane_id, value = result.arg
+                change = {"client_root": value} \
+                    if result.action == "reverse-folder" \
+                    else {"provider": value}
                 Client.leave_terminal()
-                print("[crow-cli] 작업 폴더를 %s(으)로 바꿔 리버스 에이전트를 "
-                      "새 대화로 다시 시작 중…" % new_root)
+                if result.action == "reverse-folder":
+                    print("[crow-cli] 작업 폴더를 %s(으)로 바꿔 리버스 에이전트를 "
+                          "새 대화로 다시 시작 중…" % value)
+                else:
+                    print("[crow-cli] 에이전트를 %s(으)로 바꿔 새 대화로 "
+                          "다시 시작 중…" % value)
 
-                def move(reg, pane_id=pane_id, new_root=new_root):
+                def move(reg, pane_id=pane_id, change=change):
                     found = reg.find(name)
                     win = registry_mod.Registry.active_window(found)
-                    return change_reverse_folder(reg, win, pane_id, new_root)
+                    return change_reverse_folder(reg, win, pane_id, **change)
                 try:
                     with_registry(move)
                     notice["text"] = None
@@ -1046,7 +1053,9 @@ def run_attach(name):
                         else str(error)
                     # Shown here, on the plain terminal, until Enter;
                     # the screen comes back clean, with no notice.
-                    eprint("crow-cli: ✗ 폴더 변경 실패: %s" % detail)
+                    eprint("crow-cli: ✗ %s 변경 실패: %s" % (
+                        "폴더" if "client_root" in change else "에이전트",
+                        detail))
                     try:
                         pause()
                     except EOFError:
@@ -2418,27 +2427,35 @@ def add_reverse_pane(reg, session, window, target, direction=None):
     return window, pane
 
 
-def change_reverse_folder(reg, window, pane_id, client_root):
-    """Point a reverse pane at another client folder. The folder is baked
+def change_reverse_folder(reg, window, pane_id, client_root=None,
+                          provider=None):
+    """Point a reverse pane at another client folder and/or another agent
+    (provider). The folder is baked
     into the agent's instructions and its server-side storage, so the old
     agent is replaced by a fresh one (new conversation) in the same
     layout slot. The pane gets a new id, so the new PTY starts before the
     old one stops and a failed start leaves the old agent running. Returns the pane, or None if the folder
     is unchanged. Raising leaves the registry unsaved."""
-    client_root = tools_mod.canonical(client_root)
-    if not os.path.isdir(client_root):
-        raise ValueError("폴더가 없습니다: %s" % client_root)
     pane = registry_mod.pane_by_id(window, pane_id)
     if pane is None:
         raise ValueError("pane을 찾을 수 없습니다")
     meta = dict(pane.get("meta") or window.get("meta", {}))
     if not meta.get("client_root") or not meta.get("provider"):
         raise ValueError("이 pane은 리버스 에이전트가 아닙니다")
-    if meta["client_root"] == client_root:
+    client_root = tools_mod.canonical(client_root or meta["client_root"])
+    if not os.path.isdir(client_root):
+        raise ValueError("폴더가 없습니다: %s" % client_root)
+    provider = provider or meta["provider"]
+    if provider not in reverse_mod.PROVIDERS:
+        raise ValueError("모르는 에이전트입니다: %s" % provider)
+    if meta["client_root"] == client_root and meta["provider"] == provider:
         return None
+    moved = meta["client_root"] != client_root
     old = dict(pane)
     meta["client_root"] = client_root
-    if meta.get("remote_host"):
+    meta["provider"] = provider
+    meta.pop("session_id", None)  # a new conversation either way
+    if moved and meta.get("remote_host"):
         meta.pop("session_root", None)  # set in memory per attach
         # The session's -R port is bound to the old folder's bridge.
         meta["bridge_remote_port"] = random.randint(49152, 65000)
@@ -2456,7 +2473,7 @@ def change_reverse_folder(reg, window, pane_id, client_root):
         window["zoomed"] = new_id
     pane.update(id=new_id, meta=meta, exited=None, created_at=time.time())
     if len(window["panes"]) == 1:
-        for key in ("client_root", "bridge_remote_port"):
+        for key in ("client_root", "bridge_remote_port", "provider"):
             if key in meta:
                 window.setdefault("meta", {})[key] = meta[key]
     start_reverse_pane(window, pane, reg.data["client_id"])

@@ -3334,6 +3334,9 @@ class Client(object):
                          self.MENU_SEP]
             items.append({"label": "작업 폴더 바꾸기…",
                           "do": lambda: self._open_folder_form(pane_id)})
+            if self._provider_choices(runtime):
+                items.append({"label": "에이전트 바꾸기…",
+                              "do": lambda: self._provider_menu(pane_id)})
         items += [self.MENU_SEP,
                   {"label": "새 윈도우", "do": lambda: AttachResult("new")},
                   {"label": "윈도우 이름 바꾸기…",
@@ -3351,6 +3354,31 @@ class Client(object):
         if len(self.runtimes) > 1:
             targets.append(("+ 새 윈도우", None))
         return targets
+
+    REMOTE_PROVIDERS = ("claude", "codex", "grok", "agy")
+
+    def _provider_choices(self, runtime):
+        """Agents a reverse pane could switch to (not the one it runs).
+        A local sandbox only ever runs the test agent."""
+        meta = (runtime.pane.get("meta") or {}) if runtime else {}
+        if not meta.get("client_root") or not meta.get("remote_host"):
+            return []
+        return [p for p in self.REMOTE_PROVIDERS
+                if p != meta.get("provider")]
+
+    def _provider_menu(self, pane_id):
+        runtime = self._runtime(pane_id)
+        current = (runtime.pane.get("meta") or {}).get("provider", "?") \
+            if runtime else "?"
+        items = [{"label": "지금: %s" % current, "do": None, "info": True},
+                 self.MENU_SEP]
+        items += [{"label": "%s (새 대화)" % provider,
+                   "do": (lambda provider=provider:
+                          AttachResult("reverse-provider",
+                                       (pane_id, provider)))}
+                  for provider in self._provider_choices(runtime)]
+        x, y = self._menu_at
+        self._open_menu(items, x, y, title="어느 에이전트로?")
 
     def _move_menu(self, pane_id):
         items = [{"label": label,

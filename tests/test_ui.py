@@ -1083,6 +1083,24 @@ class ReverseFolderTests(unittest.TestCase):
         result = self.type(b"b", b"e", b"t", b"a", b"\r")
         self.assertEqual(result.arg, ("r", os.path.join(self.root, "beta")))
 
+    def test_pane_menu_switches_the_agent(self):
+        agent = self.client.runtimes[0]
+        self.assertEqual(self.client._provider_choices(agent), [])  # local
+        agent.pane["meta"]["remote_host"] = "me@box"
+        self.client._pane_menu("r", 40, 5)
+        labels = [i["label"] for i in self.client.menu["items"]]
+        index = labels.index("에이전트 바꾸기…")
+        self.assertIsNone(self.client._menu_activate(index))
+        labels = [i["label"] for i in self.client.menu["items"]]
+        self.assertEqual(labels[0], "지금: claude")
+        self.assertNotIn("claude (새 대화)", labels)
+        result = self.client._menu_activate(labels.index("codex (새 대화)"))
+        self.assertEqual((result.action, result.arg),
+                         ("reverse-provider", ("r", "codex")))
+        self.client._pane_menu("s", 40, 5)  # a plain pane: no such item
+        self.assertNotIn("에이전트 바꾸기…",
+                         [i["label"] for i in self.client.menu["items"]])
+
     def test_right_click_opens_pane_menu_with_folder_item(self):
         x = self.client._area()[0]
         rects = {"r": (x, 0, 30, 20), "s": (x + 31, 0, 30, 20)}
