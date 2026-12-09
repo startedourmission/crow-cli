@@ -222,6 +222,45 @@ class UiTests(unittest.TestCase):
         out = self.attach([(b"exit\r", 2.0), (b"\x02d", 1.0)])
         self.assertIn(b"detached from other", out)
 
+    def test_switch_to_unreachable_session_stays_put(self):
+        self.cli("new", "-d", "-s", "demo", "-c", self.ws.name, "--",
+                 "exec /bin/sh")
+        self.cli("new", "-d", "-s", "far", "-c", self.ws.name, "--",
+                 "sleep 30")
+        state_path = Path(self.home.name) / "state.json"
+        state = json.loads(state_path.read_text())
+        far = next(s for s in state["sessions"] if s["name"] == "far")
+        far["kind"] = "reverse-agent"
+        far["windows"][0]["meta"] = {  # nothing listens on port 1
+            "provider": "claude", "client_root": self.ws.name,
+            "remote_host": "127.0.0.1", "remote_ssh_port": 1,
+            "bridge_remote_port": 47998,
+            "remote_socket": "/tmp/crow-none/x.sock"}
+        state_path.write_text(json.dumps(state))
+        self.addCleanup(subprocess.run, [CROW, "kill-session", "-t", "far"],
+                        env=self.env, capture_output=True, timeout=30)
+
+        def stop_bridges():
+            for path in (Path(self.home.name) / "bridges").glob("*.json"):
+                try:
+                    os.kill(json.loads(path.read_text())["pid"], 15)
+                except (OSError, ValueError, KeyError):
+                    pass
+        self.addCleanup(stop_bridges)
+        from crowcli.client import Client
+        top = 1 + Client.TOP  # first sidebar row
+        # 로컬 세션 +, demo, blank, rule, 리버스 · 127.0.0.1, far
+        row = top + 5
+        out = self.attach([
+            (("\x1b[<0;5;%dM\x1b[<0;5;%dm" % (row, row)).encode(), 0.3),
+            (b"\x1b[<35;30;10M\x1b[<35;31;10M", 6.0),  # moves meanwhile
+            (b"\x02d", 1.0)])
+        self.assertIn("far 연결 중".encode(), out)    # orange, not frozen
+        self.assertIn("far 연결 실패".encode(), out)  # one red line
+        self.assertIn(b"detached from demo", out)     # never left demo
+        self.assertNotIn(b"[<35;", out)  # mouse moves never echoed
+        self.assertNotIn("열기 실패".encode(), out)   # no plain screen
+
     def test_unreachable_remote_session_opens_a_working_one(self):
         self.cli("new", "-d", "-s", "other", "-c", self.ws.name)
         self.addCleanup(subprocess.run, [CROW, "kill-session", "-t",

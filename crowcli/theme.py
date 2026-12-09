@@ -40,4 +40,4 @@ def besc(token):
 
 # Status words the sidebar shows, by the colour that should carry them.
 STATE_TONE = {"연결됨": OK, "실행 중": OK,
-              "재접속 대기": WARN, "대기": WARN, "브리지 끊김": WARN}
+              "재접속 대기": WARN, "연결 중": WARN, "대기": WARN, "브리지 끊김": WARN}

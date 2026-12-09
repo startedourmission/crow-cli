@@ -664,6 +664,8 @@ def session_where(session, meta):
 def run_attach(name):
     forwards = {}
     unreachable = set()  # sessions whose tunnels just failed to open
+    failed_at = {}  # session -> when it last failed to open (sidebar ✗)
+    last_good = [None]  # the session last attached
     remote_drops = 0
     notice = {"text": None}  # last failure, shown in the sidebar
     fallbacks = [0]  # in a row; a fresh local session failing too = give up
@@ -676,11 +678,21 @@ def run_attach(name):
         """A session that can't be opened is left alone (for a later
         retry or deletion) and crow opens the most recent one that works,
         or a fresh local session when none does."""
+        fallbacks[0] += 1
+        back = last_good[0]
+        if broken and back and back != broken and Client._term_active \
+                and fallbacks[0] <= 3:
+            # A switch from a working session: stay on it. The failure is
+            # one red line in its closing rule and a ✗ on the session.
+            unreachable.add(broken)
+            failed_at[broken] = time.time()
+            text = str(why).replace("crow-cli: ", "").split(" — ")[0]
+            notice["text"] = "%s 연결 실패: %s" % (broken, text[:60])
+            return back  # its tunnels are still open: no new wait
         with FORWARD_LOCK:
             for proc in forwards.values():
                 proc.terminate()
             forwards.clear()
-        fallbacks[0] += 1
         if fallbacks[0] > 3:
             Client.leave_terminal()
             raise SystemExit("crow-cli: 세션을 열 수 없습니다: %s" % why)
@@ -713,6 +725,11 @@ def run_attach(name):
             if window is None:
                 name = fall_back(name, "윈도우가 없습니다")
                 continue
+            if session["kind"] == "ssh" or any(
+                    (p.get("meta") or w.get("meta", {})).get("remote_host")
+                    for w in session["windows"]
+                    for p in registry_mod.window_panes(w)):
+                Client.show_connecting(name)  # tunnels can take a while
             try:
                 spawn_window(window)
                 ensure_reverse_forwards(reg, session, forwards)
@@ -727,6 +744,8 @@ def run_attach(name):
                 name = fall_back(name, error)
                 continue
             unreachable.clear()
+            failed_at.pop(name, None)
+            last_good[0] = name
 
             def mark_attached(reg):
                 found = reg.find(name)
@@ -809,6 +828,8 @@ def run_attach(name):
                             status = "브리지 끊김"
                     else:
                         status = "실행 중" if alive else "종료"
+                    if time.time() - failed_at.get(item["name"], 0) < 300:
+                        status = "연결 실패"
                     sessions.append(dict(
                         session_where(item, meta),
                         name=item["name"], kind=item["kind"],

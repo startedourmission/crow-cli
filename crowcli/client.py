@@ -482,7 +482,18 @@ class Client(object):
             raise RuntimeError("pane %s is not running" % missing[0])
         rects = self._rects()
         stdin_fd = sys.stdin.fileno()
-        old = termios.tcgetattr(stdin_fd)
+        # Between seamless attaches the terminal stays raw (see finally):
+        # the settings to restore are the ones from before the first.
+        old = Client._held_tty or termios.tcgetattr(stdin_fd)
+        Client._held_tty = None
+        Client._connecting = None
+        if Client._term_active:
+            # Clicks and mouse moves made while the switch was connecting
+            # were meant for the old screen: drop them.
+            try:
+                termios.tcflush(stdin_fd, termios.TCIFLUSH)
+            except termios.error:
+                pass
         self._resize = False
         old_handler = signal.signal(signal.SIGWINCH, self._on_resize)
         out = outtrace.Writer(sys.stdout.buffer)
@@ -547,7 +558,34 @@ class Client(object):
             except OSError:
                 Client._term_active = False
             signal.signal(signal.SIGWINCH, old_handler)
-            termios.tcsetattr(stdin_fd, termios.TCSANOW, old)
+            if Client._term_active:
+                # A seamless switch: stay raw (no echo) while the next
+                # session connects, or mouse reports print as ^[[<35;…M.
+                Client._held_tty = old
+            else:
+                termios.tcsetattr(stdin_fd, termios.TCSANOW, old)
+
+    _held_tty = None  # terminal settings to restore after a seamless run
+    _connecting = None  # the session a seamless switch is connecting to
+    _shown = None  # the last Client that drew the screen
+
+    @classmethod
+    def show_connecting(cls, name):
+        """While a switch opens its ssh tunnels, the old screen stays up:
+        mark the session being opened, in orange, in the sidebar and the
+        closing rule, instead of a frozen screen."""
+        cls._connecting = name
+        shown = cls._shown
+        if not cls._term_active or shown is None:
+            return
+        try:
+            shown._sidebar_at = 0.0
+            shown._refresh_sidebar()
+            data = shown._sidebar_chunk() + shown._rule_chunk()
+            sys.stdout.buffer.write(b"\x1b[?25l" + data)
+            sys.stdout.buffer.flush()
+        except Exception:
+            pass
 
     _colors_probed = False  # class-wide: once per crow process
     # Results that re-attach right away without printing anything: the
@@ -565,6 +603,14 @@ class Client(object):
     def leave_terminal(cls):
         """Undo the alternate screen + modes if a seamless switch left
         them on and no attach followed (error between runs)."""
+        cls._connecting = None
+        if cls._held_tty is not None:
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW,
+                                  cls._held_tty)
+            except (termios.error, ValueError, OSError):
+                pass
+            cls._held_tty = None
         if cls._term_active:
             cls._term_active = False
             sys.stdout.buffer.write(cls.LEAVE)
@@ -789,6 +835,8 @@ class Client(object):
         def session_line(session):
             current = session.get("current")
             status = session.get("status", "")
+            if session["name"] == Client._connecting:
+                status = "연결 중"
             right, right_style = mark(
                 status, theme.STATE_TONE.get(status, theme.MUTED))
             action = ("current-session", session["name"]) if current \
@@ -1178,6 +1226,7 @@ class Client(object):
             out.flush()
         self._last_chrome = dict(frame, overlay=overlay, cursor=cursor)
         self._last_draw = time.time()
+        Client._shown = self
         self._last_bar = self._last_draw
 
     def _bar_chunk(self):
@@ -1294,7 +1343,10 @@ class Client(object):
         where = " %s " % where if where else ""
         place_style = theme.ACCENT_BOLD
         notice = self._fresh_notice()
-        if notice:  # a small failure: one red line for a few seconds
+        if Client._connecting:
+            where, place_style = " ◐ %s 연결 중… " % Client._connecting, \
+                theme.WARN
+        elif notice:  # a small failure: one red line for a few seconds
             where, place_style = " ✗ %s " % notice, theme.ERR
         foot = []
         if self._width(where) + self._width(hints) + 3 > cols:
