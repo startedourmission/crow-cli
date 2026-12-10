@@ -458,6 +458,40 @@ class RemotePathTests(unittest.TestCase):
 
 
 
+class ProxyStartupTests(unittest.TestCase):
+    def test_tools_register_before_the_client_is_reachable(self):
+        # The agent starts on the server before the client's tunnel is
+        # up; agy gives up on an MCP server that doesn't answer its
+        # handshake in time and never shows crow_client.
+        import socket as socket_mod
+        probe = socket_mod.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()  # nothing listens here
+        config = json.dumps({"host": "127.0.0.1", "port": port,
+                             "token": "t", "root": "/client/work"})
+        proc = subprocess.Popen(
+            [sys.executable, str(REPO / "crow"), "agent-proxy", config],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.kill)
+        started = time.time()
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1,
+                                     "method": "initialize",
+                                     "params": {}}) + "\n")
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2,
+                                     "method": "tools/list"}) + "\n")
+        proc.stdin.flush()
+        first = json.loads(proc.stdout.readline())
+        second = json.loads(proc.stdout.readline())
+        self.assertLess(time.time() - started, 3)
+        self.assertEqual(first["result"]["serverInfo"]["name"],
+                         "crow-client")
+        names = [t["name"] for t in second["result"]["tools"]]
+        self.assertIn("read_file", names)
+        self.assertIn("/client/work", second["result"]["tools"][0]
+                      ["description"])
+
+
 class TunnelMasterTests(unittest.TestCase):
     """Every tunnel to a server rides one master ssh connection: servers
     that cap connections per address turned most per-pane tunnels away."""

@@ -143,8 +143,15 @@ class Proxy(object):
     bridge dropped is failed as interrupted, never repeated.
     """
 
-    def __init__(self, host, port, token):
+    # Answered here, not by the client: an agent starts on the server
+    # before the client's tunnel is up, and one that waits too long for
+    # these registers no crow_client tools for the whole session (agy
+    # does). The tool list is fixed, so there's nothing to ask for.
+    LOCAL_METHODS = ("initialize", "tools/list", "ping")
+
+    def __init__(self, host, port, token, root=None):
         self.host, self.port, self.token = host, port, token
+        self.root = root
         self.lock = threading.Lock()
         self.out_lock = threading.Lock()
         self.pending = {}
@@ -262,6 +269,11 @@ class Proxy(object):
             except ValueError:
                 continue
             identifier = message.get("id")
+            if self.root and identifier is not None and \
+                    message.get("method") in self.LOCAL_METHODS:
+                self.reply(json.dumps(tools.handle_message(self.root,
+                                                           message)))
+                continue
             with self.lock:
                 if identifier is None:
                     if self.stream is not None:
@@ -434,7 +446,8 @@ def prepare(request):
             "$HOME", os.path.expanduser("~"))
     proxy_arg = json.dumps({"host": request.get("bridge_host", "127.0.0.1"),
                             "port": request["bridge_port"],
-                            "token": request["token"]})
+                            "token": request["token"],
+                            "root": request["client_root"]})
     proxy_cmd = [request["python"], "-m", "crowcli.cli",
                  "agent-proxy", proxy_arg]
     if request.get("runtime_path"):

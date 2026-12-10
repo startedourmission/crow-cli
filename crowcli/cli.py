@@ -3009,7 +3009,8 @@ def build_parser():
 def _run_proxy(config_text):
     config = json.loads(config_text)
     return reverse_mod.Proxy(config.get("host", "127.0.0.1"),
-                             int(config["port"]), config["token"]).run()
+                             int(config["port"]), config["token"],
+                             root=config.get("root")).run()
 
 
 def _run_prepare(_args):
