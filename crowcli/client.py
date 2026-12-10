@@ -299,11 +299,15 @@ class Client(object):
                  explorer_root_provider=None, reverse_data_provider=None,
                  sidebar_data_provider=None, notice_provider=None,
                  windows_provider=None, host_form=None, image_target=None,
-                 key_actions=None, layout_saver=None, history_provider=None):
+                 key_actions=None, layout_saver=None, history_provider=None,
+                 messages_provider=None):
         self.hooks = hooks
         # (provider, client_root, host_ref=, local=) -> [{"id", "title",
         # "updated"}]: earlier reverse conversations, raising on failure
         self.history_provider = history_provider
+        # session name -> recent agent messages [{from_label, to_label,
+        # text, at}] for the session menu's log
+        self.messages_provider = messages_provider
         self._history = None
         # (window_id, layout tree) -> None: persists a dragged divider
         self.layout_saver = layout_saver
@@ -594,7 +598,8 @@ class Client(object):
     SEAMLESS = ("switch", "switch-session", "split-v", "split-h", "zoom",
                 "new", "open-file", "ssh-connect", "host-disconnect",
                 "new-session", "rename-window", "rename-session",
-                "kill-pane", "kill-session", "kill-window", "move-pane")
+                "kill-pane", "kill-session", "kill-window", "move-pane",
+                "agent-messages")
     _term_active = False
     LEAVE = (b"\x1b[r\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
              b"\x1b[?2004l\x1b[?1l\x1b[?25h\x1b[?1049l")
@@ -793,6 +798,9 @@ class Client(object):
                 status = "연결 중"
             right, right_style = mark(
                 status, theme.STATE_TONE.get(status, theme.MUTED))
+            if session.get("unread"):  # agent messages not read yet
+                right, right_style = "✉ %d %s" % (session["unread"],
+                                                  right), theme.ACCENT
             action = ("current-session", session["name"]) if current \
                 else ("switch-session", session["name"])
             lines.append(((("▌ " if current else "  ") + session["name"],
@@ -3473,12 +3481,48 @@ class Client(object):
             items.append({"label": "이 세션으로 이동",
                           "do": lambda: AttachResult("switch-session",
                                                      name)})
+        info = next((s for s in self._sidebar_data.get("sessions", [])
+                     if s.get("name") == name), {})
+        if info.get("agents", 0) >= 2:  # someone to talk to
+            on = bool(info.get("messages"))
+            items.append({"label": "에이전트 간 메시지 끄기" if on
+                          else "에이전트 간 메시지 켜기",
+                          "do": lambda: AttachResult(
+                              "agent-messages", (name, not on))})
+            if on or info.get("unread"):
+                items.append({"label": "메시지 기록…",
+                              "do": lambda: self._messages_menu(name)})
         items += [{"label": "이름 바꾸기…",
                    "do": lambda: self._rename_session_prompt(name)},
                   self.MENU_SEP,
                   {"label": "세션 삭제…", "danger": True,
                    "do": lambda: self._confirm_kill_session(name)}]
         self._open_menu(items, gx, gy, title=name)
+
+    def _messages_menu(self, name):
+        """The last messages the agents of a session exchanged."""
+        entries = []
+        if self.messages_provider:
+            try:
+                entries = self.messages_provider(name) or []
+            except Exception:
+                entries = []
+        width = 56
+        items = []
+        for entry in entries[-12:]:
+            head = "%s %s → %s" % (
+                time.strftime("%H:%M", time.localtime(entry["at"])),
+                entry.get("from_label", "?"), entry.get("to_label", "?"))
+            text = " ".join(str(entry.get("text", "")).split())
+            items.append({"label": self._fit(head, width)[0], "do": None,
+                          "info": True})
+            items.append({"label": "  " + self._fit(text, width - 2)[0],
+                          "do": None, "info": True})
+        if not items:
+            items = [{"label": "아직 주고받은 메시지가 없어요", "do": None,
+                      "info": True}]
+        x, y = self._menu_at
+        self._open_menu(items, x, y, title="%s · 에이전트 메시지" % name)
 
     def _host_menu(self, host, gx, gy):
         """A host's popup, shaped like a session's: connect, run an agent

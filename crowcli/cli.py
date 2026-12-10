@@ -21,6 +21,7 @@ import uuid
 
 from . import __version__, daemon as daemon_mod, registry as registry_mod
 from . import clipimage, reverse as reverse_mod, tools as tools_mod
+from . import messages as messages_mod
 from .client import Client
 
 ENTRY = os.path.join(os.path.dirname(os.path.dirname(
@@ -955,6 +956,10 @@ def run_attach(name):
                                        root=pane_root(window, pane)) \
                     or pane["cwd"]
 
+            def session_messages(target):
+                found = registry_mod.load_registry().find(target)
+                return messages_mod.session_log(found) if found else []
+
             def reverse_data():
                 fresh = registry_mod.load_registry()
                 hosts = sorted(fresh.data.get("hosts", []),
@@ -1003,10 +1008,16 @@ def run_attach(name):
                         status = "실행 중" if alive else "종료"
                     if time.time() - failed_at.get(item["name"], 0) < 300:
                         status = "연결 실패"
+                    agents = messages_mod.agents_of(item) \
+                        if item["kind"].startswith("reverse") else []
                     sessions.append(dict(
                         session_where(item, meta),
                         name=item["name"], kind=item["kind"],
-                        status=status, current=item["name"] == current))
+                        status=status, current=item["name"] == current,
+                        agents=len(agents),
+                        messages=bool(item.get("agent_messages")),
+                        unread=messages_mod.unread_count(item)
+                        if agents else 0))
                 hosts = []
                 for host in fresh.data.get("hosts", []):
                     ssh_name = ssh_session_name(host)
@@ -1041,6 +1052,7 @@ def run_attach(name):
                             reverse_data_provider=reverse_data,
                             sidebar_data_provider=sidebar_data,
                             notice_provider=lambda: notice["text"],
+                            messages_provider=session_messages,
                             windows_provider=window_tabs,
                             host_form={"keys": host_form_keys,
                                        "derive": derive_host_name,
@@ -1158,6 +1170,15 @@ def run_attach(name):
                 continue
             if result.action == "switch-session":
                 name = result.arg
+                continue
+            if result.action == "agent-messages":
+                target, enable = result.arg
+
+                def toggle(reg, target=target, enable=enable):
+                    found = reg.find(target)
+                    if found is not None:
+                        found["agent_messages"] = bool(enable)
+                with_registry(toggle)
                 continue
             if result.action == "ssh-connect":
                 record = host_record(result.arg)
@@ -2590,6 +2611,7 @@ def start_reverse_pane(window, pane, client_id):
     pane["cwd"] = prepared["directory"]
     meta["token"] = bridge["token"]
     meta["server_directory"] = prepared["directory"]
+    meta["agent_id"] = prepared.get("agent_id")
     if not meta.get("remote_host"):
         spawn_pane(window, pane)
 
@@ -2708,6 +2730,7 @@ def launch_reverse_agent(provider, client_root, name=None, host_ref=None,
         meta = {"client_root": client_root, "session_root": session_root,
                 "server_home": server_home, "provider": provider,
                 "server_directory": prepared["directory"],
+                "agent_id": prepared.get("agent_id"),
                 "token": bridge["token"]}
         cwd = prepared["directory"]
         command = prepared["command"]
@@ -2758,6 +2781,7 @@ def launch_reverse_agent(provider, client_root, name=None, host_ref=None,
         uid = remote_exec(host, ["id", "-u"]).stdout.strip()
         meta = {"client_root": client_root, "provider": provider,
                 "server_directory": prepared["directory"],
+                "agent_id": prepared.get("agent_id"),
                 "token": bridge["token"], "remote_host": record["address"],
                 "remote_host_name": record.get("name"),
                 "remote_ssh_port": record.get("port"),
@@ -3010,7 +3034,8 @@ def _run_proxy(config_text):
     config = json.loads(config_text)
     return reverse_mod.Proxy(config.get("host", "127.0.0.1"),
                              int(config["port"]), config["token"],
-                             root=config.get("root")).run()
+                             root=config.get("root"),
+                             agent=config.get("agent")).run()
 
 
 def _run_prepare(_args):

@@ -912,13 +912,15 @@ class McpEndToEndTests(unittest.TestCase):
             return None, text
         return json.loads(text), None
 
-    def test_handshake_lists_the_six_tools(self):
+    def test_handshake_lists_the_tools(self):
         init = self.rpc("initialize", {"protocolVersion": "2024-11-05"})
         self.assertEqual(init["result"]["serverInfo"]["name"], "crow-client")
         names = [t["name"] for t in self.rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["workspace_info", "list_directory",
                                  "read_file", "write_file", "edit_file",
-                                 "shell"])
+                                 "shell", "list_agents",
+                                 "send_agent_message",
+                                 "read_agent_messages"])
         self.assertIn("error", self.rpc("no/such/method"))
         _value, error = self.call("rm_rf")
         self.assertIn("Unknown", error)
