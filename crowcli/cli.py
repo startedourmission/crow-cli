@@ -1015,7 +1015,6 @@ def run_attach(name):
                         name=item["name"], kind=item["kind"],
                         status=status, current=item["name"] == current,
                         agents=len(agents),
-                        messages=bool(item.get("agent_messages")),
                         unread=messages_mod.unread_count(item)
                         if agents else 0))
                 hosts = []
@@ -1170,15 +1169,6 @@ def run_attach(name):
                 continue
             if result.action == "switch-session":
                 name = result.arg
-                continue
-            if result.action == "agent-messages":
-                target, enable = result.arg
-
-                def toggle(reg, target=target, enable=enable):
-                    found = reg.find(target)
-                    if found is not None:
-                        found["agent_messages"] = bool(enable)
-                with_registry(toggle)
                 continue
             if result.action == "ssh-connect":
                 record = host_record(result.arg)

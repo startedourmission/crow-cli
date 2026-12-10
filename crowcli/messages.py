@@ -3,8 +3,7 @@
 Runs on the client, inside the crow_client bridge. An agent is known by
 the id of its launch folder on the server; the proxy stamps that id on
 every tool call, so an agent can't speak for another. Only agents of the
-same session can reach each other, and only once the user switched
-messages on for that session (session menu). A message is information
+same session can reach each other. A message is information
 for the receiver, never an instruction from the user: it is labelled so,
 and nothing is ever typed into another pane — an agent reads its
 messages when it asks for them.
@@ -129,11 +128,6 @@ def handle(name, args):
     if session is None:
         raise MessageError("This agent is not part of a crow session any "
                            "more.")
-    if not session.get("agent_messages"):
-        raise MessageError(
-            "Agent messages are off for the crow session %r. Only the user "
-            "can switch them on (crow sidebar: session menu)."
-            % session["name"])
     peers = [(a, label) for a, label, _p in agents_of(session) if a != agent]
     if name == "list_agents":
         return {"you": me, "session": session["name"],

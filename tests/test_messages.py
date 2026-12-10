@@ -44,26 +44,16 @@ class MessageTests(unittest.TestCase):
                  "layout": {"leaf": "p3"}}]}]}
         reg.save()
 
-    def enable(self, on=True):
-        reg = registry.load_registry()
-        reg.find("team")["agent_messages"] = on
-        reg.save()
-
     def call(self, agent, name, **args):
         args[messages.AGENT_ARG] = agent
         return messages.handle(name, args)
 
-    def test_off_until_the_user_switches_it_on(self):
-        with self.assertRaises(messages.MessageError) as error:
-            self.call("a1", "list_agents")
-        self.assertIn("Only the user", str(error.exception))
-        self.enable()
+    def test_on_for_the_agents_of_a_session(self):
         self.assertEqual(self.call("a1", "list_agents"),
                          {"you": "work.0 (claude)", "session": "team",
                           "agents": ["work.1 (codex)"]})
 
     def test_send_read_and_unread_counts(self):
-        self.enable()
         self.assertEqual(self.call("a1", "send_agent_message",
                                    to="work.1", text="tests pass?"),
                          {"sent_to": "work.1 (codex)"})
@@ -80,18 +70,15 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(log[-1]["to_label"], "work.1 (codex)")
 
     def test_other_sessions_and_unknown_names_are_out_of_reach(self):
-        self.enable()
         with self.assertRaises(messages.MessageError):
             self.call("a1", "send_agent_message", to="solo.0", text="hi")
-        with self.assertRaises(messages.MessageError):
-            self.call("a3", "list_agents")  # its session has them off
+        self.assertEqual(self.call("a3", "list_agents")["agents"], [])
         with self.assertRaises(messages.MessageError):
             self.call("nobody", "list_agents")
         with self.assertRaises(messages.MessageError):
             messages.handle("list_agents", {})  # an older agent
 
     def test_limits(self):
-        self.enable()
         with self.assertRaises(messages.MessageError):
             self.call("a1", "send_agent_message", to="work.1",
                       text="x" * (messages.TEXT_MAX + 1))
@@ -107,13 +94,12 @@ class MessageTests(unittest.TestCase):
             self.assertIn(name, names)
         reply = tools.handle_message("/w", {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "list_agents", "arguments": {
-                messages.AGENT_ARG: "a1"}}})
-        self.assertTrue(reply["result"]["isError"])  # off: told why
+            "params": {"name": "send_agent_message", "arguments": {
+                "to": "nobody", "text": "x", messages.AGENT_ARG: "a1"}}})
+        self.assertTrue(reply["result"]["isError"])  # told why
 
     def test_the_proxy_names_the_caller_not_the_agent(self):
         # An agent can't send as another by setting the id itself.
-        self.enable()
         root = tempfile.mkdtemp(prefix="cmw-", dir="/tmp")
         bridge = reverse.Bridge(root, "tok")
         thread = threading.Thread(target=bridge.serve_forever, daemon=True)
@@ -145,12 +131,12 @@ class MessageTests(unittest.TestCase):
 
 
 class MessageMenuTests(unittest.TestCase):
-    def make_client(self, unread=0, on=False):
+    def make_client(self, unread=0):
         from crowcli.client import Client
         client = Client(object(), sidebar_data_provider=lambda: {
             "sessions": [{"name": "team", "kind": "reverse-agent",
                           "status": "연결됨", "agents": 2,
-                          "messages": on, "unread": unread},
+                          "unread": unread},
                          {"name": "solo", "kind": "reverse-agent",
                           "status": "연결됨", "agents": 1}],
             "hosts": [], "keys": []},
@@ -161,28 +147,21 @@ class MessageMenuTests(unittest.TestCase):
         client._refresh_sidebar()
         return client
 
-    def test_session_menu_switches_messages_and_shows_the_log(self):
+    def test_session_menu_shows_the_log(self):
         client = self.make_client()
         client._session_menu("team", False, 30, 5)
         labels = [i["label"] for i in client.menu["items"]]
-        self.assertNotIn("메시지 기록…", labels)
-        result = client._menu_activate(labels.index("에이전트 간 메시지 켜기"))
-        self.assertEqual((result.action, result.arg),
-                         ("agent-messages", ("team", True)))
-        client = self.make_client(on=True)
-        client._session_menu("team", False, 30, 5)
-        labels = [i["label"] for i in client.menu["items"]]
-        self.assertIn("에이전트 간 메시지 끄기", labels)
-        client._menu_activate(labels.index("메시지 기록…"))
+        self.assertFalse(any("켜기" in l or "끄기" in l for l in labels))
+        client._menu_activate(labels.index("에이전트 메시지 기록…"))
         text = " ".join(i["label"] for i in client.menu["items"])
         self.assertIn("work.0 (claude) → work.1 (codex)", text)
         self.assertIn("tests pass?", text)
         client._session_menu("solo", False, 30, 5)  # nobody to talk to
-        self.assertNotIn("에이전트 간 메시지 켜기",
+        self.assertNotIn("에이전트 메시지 기록…",
                          [i["label"] for i in client.menu["items"]])
 
     def test_sidebar_counts_unread_messages(self):
-        client = self.make_client(unread=2, on=True)
+        client = self.make_client(unread=2)
         self.assertIn("✉ 2".encode(), client._sidebar_chunk())
 
 

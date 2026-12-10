@@ -134,7 +134,7 @@ def tool_definitions(root):
                                 "timeout": {"type": "number", "minimum": 1,
                                             "maximum": 120}}, ["command"]),
         tool("list_agents", "Other AI agents in this crow session you can "
-             "message (only if the user switched agent messages on).", {}),
+             "message.", {}),
         tool("send_agent_message", "Send a short message to another agent "
              "of this crow session (a name from list_agents). It reads it "
              "when it calls read_agent_messages; nothing is typed into its "

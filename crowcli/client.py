@@ -598,8 +598,7 @@ class Client(object):
     SEAMLESS = ("switch", "switch-session", "split-v", "split-h", "zoom",
                 "new", "open-file", "ssh-connect", "host-disconnect",
                 "new-session", "rename-window", "rename-session",
-                "kill-pane", "kill-session", "kill-window", "move-pane",
-                "agent-messages")
+                "kill-pane", "kill-session", "kill-window", "move-pane")
     _term_active = False
     LEAVE = (b"\x1b[r\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
              b"\x1b[?2004l\x1b[?1l\x1b[?25h\x1b[?1049l")
@@ -3483,15 +3482,9 @@ class Client(object):
                                                      name)})
         info = next((s for s in self._sidebar_data.get("sessions", [])
                      if s.get("name") == name), {})
-        if info.get("agents", 0) >= 2:  # someone to talk to
-            on = bool(info.get("messages"))
-            items.append({"label": "에이전트 간 메시지 끄기" if on
-                          else "에이전트 간 메시지 켜기",
-                          "do": lambda: AttachResult(
-                              "agent-messages", (name, not on))})
-            if on or info.get("unread"):
-                items.append({"label": "메시지 기록…",
-                              "do": lambda: self._messages_menu(name)})
+        if info.get("agents", 0) >= 2:  # agents that can talk
+            items.append({"label": "에이전트 메시지 기록…",
+                          "do": lambda: self._messages_menu(name)})
         items += [{"label": "이름 바꾸기…",
                    "do": lambda: self._rename_session_prompt(name)},
                   self.MENU_SEP,
