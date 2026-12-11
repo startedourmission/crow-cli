@@ -581,6 +581,25 @@ exit 1
         self.assertEqual(len(self.calls(" -M ")), 1)  # still one login
         self.assertTrue(cli.master_options(record))
 
+    def test_a_new_master_gets_its_own_socket(self):
+        # The master it replaces removes its socket when it exits: if they
+        # shared a path, that took the new master's socket with it.
+        cli = self.cli
+        record = {"address": "u@h"}
+        first = cli.open_tunnel(cli.ssh_tunnel_args(
+            record, ["-R", "127.0.0.1:50000:127.0.0.1:40000"]))
+        old_path = first.path
+        cli.MASTERS[old_path].kill()  # it drops
+        cli.MASTERS[old_path].wait()
+        second = cli.open_tunnel(cli.ssh_tunnel_args(
+            record, ["-R", "127.0.0.1:50000:127.0.0.1:40000"]))
+        self.assertIsNone(second.poll())
+        self.assertNotEqual(second.path, old_path)
+        os.unlink(old_path)  # the old one cleans up after itself...
+        self.assertTrue(os.path.exists(second.path))  # ...not the new one
+        self.assertEqual(cli.find_master("u@h", cli._tunnel_parts(
+            cli.ssh_tunnel_args(record, []))[0]), second.path)
+
     def test_a_refused_login_says_why(self):
         cli = self.cli
         Path(self.dir, "ssh").write_text(

@@ -503,10 +503,27 @@ def _tunnel_parts(args):
     return options, forwards, args[-1]
 
 
-def control_path(address, options):
+def control_base(address, options):
     key = json.dumps([address, options], sort_keys=True).encode()
     return os.path.join(registry_mod.home(), "mux",
                         hashlib.sha1(key).hexdigest()[:12])
+
+
+def _socket_dead(path):
+    """Nothing listens on this control socket (a master killed without
+    cleaning up): safe to remove. A busy master doesn't count."""
+    import socket as socket_mod
+    probe = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+    probe.settimeout(1)
+    try:
+        probe.connect(path)
+        return False
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
 
 
 def master_alive(path, address):
@@ -517,28 +534,52 @@ def master_alive(path, address):
         return proc.poll() is None and os.path.exists(path)
     if not os.path.exists(path):
         return False
-    try:
-        return subprocess.run(
-            ["ssh", "-S", path, "-O", "check", address],
-            stdin=subprocess.DEVNULL, capture_output=True,
-            timeout=5).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    for _attempt in (0, 1):  # a busy master may miss one check
+        try:
+            if subprocess.run(
+                    ["ssh", "-S", path, "-O", "check", address],
+                    stdin=subprocess.DEVNULL, capture_output=True,
+                    timeout=5).returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+def find_master(address, options):
+    """The control socket of a live master to the server, ours or one an
+    earlier crow left, or None."""
+    base = control_base(address, options)
+    paths = sorted(glob.glob(base + "-*"), key=lambda p: -os.path.getmtime(p)
+                   if os.path.exists(p) else 0)
+    for path in [p for p in MASTERS if p.startswith(base + "-")] + paths:
+        if master_alive(path, address):
+            return path
+        if path not in MASTERS and os.path.exists(path) and \
+                _socket_dead(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    return None
 
 
 def ensure_master(address, options):
     """The control socket of a live master connection to the server,
-    opened if needed. Raises TunnelError with ssh's reason."""
-    path = control_path(address, options)
+    opened if needed. Raises TunnelError with ssh's reason. Each master
+    gets a socket of its own: a master shares no path with the one it
+    replaces, which removes its socket when it finally exits."""
     with MASTER_LOCK:
-        if master_alive(path, address):
-            return path
-        proc = MASTERS.pop(path, None)
-        if proc is not None:
-            proc.terminate()
+        found = find_master(address, options)
+        if found:
+            return found
+        for stale, proc in list(MASTERS.items()):
+            if stale.startswith(control_base(address, options) + "-"):
+                proc.terminate()
+                MASTERS.pop(stale, None)
+        path = "%s-%s" % (control_base(address, options),
+                          secrets.token_hex(3))
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        if os.path.exists(path):
-            os.unlink(path)  # left by a master that is gone
         errors = tempfile.TemporaryFile()
         proc = subprocess.Popen(
             ["ssh", "-N", "-M", "-S", path, "-o", "ControlPersist=no",
@@ -574,8 +615,8 @@ def master_options(host):
     (a quick command then needs no new login); none otherwise."""
     record = host_record(host)
     options = _tunnel_parts(ssh_tunnel_args(record, []))[0]
-    path = control_path(record["address"], options)
-    if not master_alive(path, record["address"]):
+    path = find_master(record["address"], options)
+    if not path:
         return []
     return ["-o", "ControlPath=" + path, "-o", "ControlMaster=no"]
 
@@ -1105,8 +1146,9 @@ def run_attach(name):
                 if code is None and dead_meta.get("remote_host"):
                     # Only the ssh forward dropped; the agent still runs
                     # on the server, so keep the session for re-attach.
+                    # Re-attached at once: nothing to report unless it
+                    # keeps failing (below).
                     remote_drops += 1
-                    notice["text"] = "원격 연결 끊김: %s" % name
                     # A half-dead tunnel can outlive the drop; reopen all.
                     with FORWARD_LOCK:
                         for proc in forwards.values():
@@ -1118,7 +1160,7 @@ def run_attach(name):
                     # The agent is still on the server; leave the session
                     # for a later re-attach and carry on in one that works.
                     remote_drops = 0
-                    notice["text"] = None
+                    notice["text"] = "원격 연결 끊김: %s" % name
                     unreachable.add(name)
                     name = other_session(unreachable) or with_registry(
                         lambda reg: new_local_session(reg, os.getcwd()))
