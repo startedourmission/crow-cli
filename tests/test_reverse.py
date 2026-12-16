@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -611,6 +612,105 @@ exit 1
         self.assertIn("Connection reset", cli.tunnel_error(tunnel))
 
 
+    DEAD_SSH = """#!/bin/sh
+echo "$*" >> "$CROW_FAKE_LOG"
+case "$*" in *u@dead*) sleep 2; echo "Operation timed out" >&2; exit 255;; esac
+"""
+
+    def dead_server(self):
+        """ssh to u@dead takes 2 s to fail; other servers work."""
+        Path(self.dir, "ssh").write_text(
+            self.DEAD_SSH + self.FAKE_SSH.split("\n", 2)[2])
+        self.cli.SERVERS.clear()
+        self.addCleanup(self.cli.SERVERS.clear)
+
+    def test_a_dead_server_does_not_hold_up_other_sessions(self):
+        from unittest import mock
+        cli = self.cli
+        self.dead_server()
+
+        def session(name, host):
+            meta = {"client_root": "/ws", "remote_host": host,
+                    "bridge_remote_port": 50000,
+                    "remote_socket": "/tmp/x/%s.sock" % name}
+            return {"name": name, "kind": "reverse-agent", "windows": [
+                {"id": "w" + name, "name": "w", "meta": dict(meta),
+                 "panes": [{"id": name, "meta": dict(meta)}],
+                 "layout": {"leaf": name}}]}
+        local = {"name": "main", "kind": "local", "windows": [
+            {"id": "wl", "name": "w", "meta": {},
+             "panes": [{"id": "l", "meta": {}}], "layout": {"leaf": "l"}}]}
+        alive = session("ok", "u@h")
+        reg = mock.Mock()
+        reg.data = {"sessions": [session("gone", "u@dead"), alive, local]}
+        forwards = {}
+        with mock.patch.object(cli.registry_mod, "load_registry",
+                               return_value=reg), \
+                mock.patch.object(cli, "ensure_bridge", return_value={
+                    "port": 40000, "token": "t"}):
+            watcher = threading.Thread(target=cli.keep_bridge_tunnels,
+                                       args=(forwards,))
+            watcher.start()
+            deadline = time.time() + 5
+            while time.time() < deadline and not (
+                    self.log.exists() and self.calls("u@dead")):
+                time.sleep(0.01)
+            start = time.time()
+            cli.ensure_reverse_forwards(reg, local, forwards)
+            self.assertLess(time.time() - start, 0.5)
+            cli.ensure_reverse_forwards(reg, alive, forwards)
+            self.assertTrue(watcher.is_alive())  # still trying u@dead
+            self.assertEqual(cli.reverse_tunnel_state(alive, forwards), "up")
+            watcher.join()
+            # It rests now: the next round doesn't try it again...
+            tried = len(self.calls("u@dead"))
+            cli.keep_bridge_tunnels(forwards)
+            self.assertEqual(len(self.calls("u@dead")), tried)
+            # ...unless the network changed.
+            with mock.patch.object(cli, "route_to", return_value="10.9.9.9"):
+                cli.keep_bridge_tunnels(forwards)
+            self.assertEqual(len(self.calls("u@dead")), tried + 1)
+
+    def test_waiting_for_a_failed_login_does_not_repeat_it(self):
+        cli = self.cli
+        self.dead_server()
+        args = cli.ssh_tunnel_args({"address": "u@dead"},
+                                   ["-R", "127.0.0.1:1:127.0.0.1:2"])
+        tunnels = []
+        threads = [threading.Thread(
+            target=lambda: tunnels.append(cli.open_tunnel(args)))
+            for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual([t.poll() for t in tunnels], [255, 255])
+        self.assertEqual(len(self.calls(" -M ")), 1)
+        # Asked for again later (a click on the session): tried at once.
+        cli.open_tunnel(args)
+        self.assertEqual(len(self.calls(" -M ")), 2)
+
+    def test_retries_slow_down_and_start_over_after_a_login(self):
+        from unittest import mock
+        cli = self.cli
+        server = cli.Server("u@h")
+        with mock.patch.object(cli, "route_to", return_value="10.0.0.2"):
+            for rest in (10, 30, 60, 300, 300):
+                server.failed("x")
+                server.failed_at = time.time() - rest + 2
+                self.assertTrue(server.resting())
+                server.failed_at = time.time() - rest - 1
+                self.assertFalse(server.resting())
+        cli.SERVERS.clear()
+        self.addCleanup(cli.SERVERS.clear)
+        args = cli.ssh_tunnel_args({"address": "u@h"},
+                                   ["-R", "127.0.0.1:1:127.0.0.1:2"])
+        options, _forward, address = cli._tunnel_parts(args)
+        cli.server_for(address, options).fails = 3
+        self.assertIsNone(cli.open_tunnel(args).poll())
+        self.assertFalse(cli.server_for(address, options).resting())
+
+
 class RemoteForwardTests(unittest.TestCase):
     """Remote reverse panes: one -R per bridge port, one -L per pane,
     kept across re-attaches and closed when their pane is gone."""
@@ -715,9 +815,15 @@ class RemoteForwardTests(unittest.TestCase):
                 mock.patch.object(cli, "ensure_bridge",
                                   return_value={"port": 40001,
                                                 "token": "t"}), \
+                mock.patch.object(cli.registry_mod, "load_registry",
+                                  return_value=Reg()), \
                 mock.patch.object(cli, "open_tunnel", popen):
             self.assertIsNone(cli.reverse_tunnel_state(reverse, forwards))
+            # Switching to the local session doesn't open it (that could
+            # mean waiting for a dead server): the watcher does.
             cli.ensure_reverse_forwards(Reg(), local, forwards)
+            self.assertEqual(forwards, {})
+            cli.keep_bridge_tunnels(forwards)
             self.assertEqual([k[0] for k in forwards], ["bridge"])
             self.assertIn("127.0.0.1:50001:127.0.0.1:40001", procs[0].args)
             self.assertEqual(cli.reverse_tunnel_state(reverse, forwards),
@@ -727,6 +833,9 @@ class RemoteForwardTests(unittest.TestCase):
             self.assertEqual(cli.reverse_tunnel_state(reverse, forwards),
                              "down")
             cli.ensure_reverse_forwards(Reg(), local, forwards)
+            self.assertEqual(len(procs), 1)
+            procs[0].crow_started = 0
+            cli.keep_bridge_tunnels(forwards)
             self.assertEqual(len(procs), 2)
             self.assertEqual(cli.reverse_tunnel_state(reverse, forwards),
                              "up")

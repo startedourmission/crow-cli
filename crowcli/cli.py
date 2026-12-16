@@ -12,6 +12,7 @@ import re
 import secrets
 import shlex
 import signal
+import socket
 import subprocess
 import tempfile
 import sys
@@ -310,33 +311,37 @@ def bridge_state_path(root):
     return os.path.join(base, digest + ".json")
 
 
+BRIDGE_LOCK = threading.Lock()  # one bridge per root, not one per thread
+
+
 def ensure_bridge(root):
     """Start (or reuse) the client-side crow_client bridge for a root."""
-    path = bridge_state_path(root)
-    if os.path.exists(path):
-        try:
-            with open(path) as fh:
-                state = json.load(fh)
-            os.kill(state["pid"], 0)
-            return state
-        except (ValueError, KeyError, ProcessLookupError, PermissionError):
-            pass
-    token = secrets.token_hex(16)
-    proc = subprocess.Popen(
-        [sys.executable, ENTRY, "agent-bridge", "--root", root,
-         "--token", token],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        start_new_session=True, text=True)
-    line = proc.stdout.readline()
-    port = json.loads(line)["port"]
-    state = {"pid": proc.pid, "port": port, "token": token,
-             "root": tools_mod.canonical(root)}
-    tmp = path + ".tmp"
-    with open(tmp, "w") as fh:
-        json.dump(state, fh)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-    return state
+    with BRIDGE_LOCK:
+        path = bridge_state_path(root)
+        if os.path.exists(path):
+            try:
+                with open(path) as fh:
+                    state = json.load(fh)
+                os.kill(state["pid"], 0)
+                return state
+            except (ValueError, KeyError, ProcessLookupError, PermissionError):
+                pass
+        token = secrets.token_hex(16)
+        proc = subprocess.Popen(
+            [sys.executable, ENTRY, "agent-bridge", "--root", root,
+             "--token", token],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True, text=True)
+        line = proc.stdout.readline()
+        port = json.loads(line)["port"]
+        state = {"pid": proc.pid, "port": port, "token": token,
+                 "root": tools_mod.canonical(root)}
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(state, fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return state
 
 
 def any_bridge_alive():
@@ -422,6 +427,8 @@ def reverse_bridge_tunnels(session, detail=False):
     return tunnels
 
 
+# Guards the `forwards` map only. Never hold it while ssh connects: the
+# screen thread takes it on every window or session switch.
 FORWARD_LOCK = threading.RLock()
 BRIDGE_WATCH = 10  # seconds between checks of the crow_client tunnels
 
@@ -479,11 +486,63 @@ def clear_stale_remote_port(record, port, token):
 # a server that turns new logins away still shows what it already runs.
 # Tunnels are added to it and cancelled with -O.
 MASTERS = {}  # control socket path -> the master ssh process we started
-MASTER_LOCK = threading.RLock()
+MASTER_LOCK = threading.Lock()  # guards SERVERS
+SERVERS = {}  # control_base -> Server
+RETRY_STEPS = (10, 30, 60, 300)  # seconds of rest after the nth failure
 
 
 class TunnelError(Exception):
     pass
+
+
+class Server(object):
+    """Login state of one server. `lock` is held while logging in, so an
+    unreachable server only delays those who want that same server."""
+
+    def __init__(self, address):
+        self.address = address
+        self.lock = threading.Lock()
+        self.fails = 0
+        self.failed_at = 0.0
+        self.error = ""
+        self.route = None  # our address towards it when it last failed
+
+    def failed(self, error):
+        self.fails += 1
+        self.error = error
+        self.route = route_to(self.address)
+        self.failed_at = time.time()
+
+    def resting(self):
+        """It failed lately and the network is still the same: background
+        retries wait. Opening a session never asks this."""
+        if not self.fails:
+            return False
+        rest = RETRY_STEPS[min(self.fails, len(RETRY_STEPS)) - 1]
+        return 0 <= time.time() - self.failed_at < rest and \
+            route_to(self.address) == self.route
+
+
+def server_for(address, options):
+    with MASTER_LOCK:
+        return SERVERS.setdefault(control_base(address, options),
+                                  Server(address))
+
+
+def route_to(address):
+    """This computer's own address on the way to a server: it changes with
+    the network or a VPN. Connecting a UDP socket sends nothing. A name
+    only ssh knows (a config alias) falls back to the default route."""
+    for host in (address.rsplit("@", 1)[-1], "192.0.2.1"):
+        try:
+            family, kind, proto, _name, target = socket.getaddrinfo(
+                host, 22, type=socket.SOCK_DGRAM)[0]
+            with socket.socket(family, kind, proto) as probe:
+                probe.connect(target)
+                return probe.getsockname()[0]
+        except (OSError, UnicodeError):
+            continue
+    return None
 
 
 def _tunnel_parts(args):
@@ -552,7 +611,7 @@ def find_master(address, options):
     base = control_base(address, options)
     paths = sorted(glob.glob(base + "-*"), key=lambda p: -os.path.getmtime(p)
                    if os.path.exists(p) else 0)
-    for path in [p for p in MASTERS if p.startswith(base + "-")] + paths:
+    for path in [p for p in list(MASTERS) if p.startswith(base + "-")] + paths:
         if master_alive(path, address):
             return path
         if path not in MASTERS and os.path.exists(path) and \
@@ -569,45 +628,60 @@ def ensure_master(address, options):
     opened if needed. Raises TunnelError with ssh's reason. Each master
     gets a socket of its own: a master shares no path with the one it
     replaces, which removes its socket when it finally exits."""
-    with MASTER_LOCK:
+    server = server_for(address, options)
+    asked = time.time()
+    with server.lock:
         found = find_master(address, options)
         if found:
+            server.fails = 0
             return found
-        for stale, proc in list(MASTERS.items()):
-            if stale.startswith(control_base(address, options) + "-"):
-                proc.terminate()
-                MASTERS.pop(stale, None)
-        path = "%s-%s" % (control_base(address, options),
-                          secrets.token_hex(3))
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        errors = tempfile.TemporaryFile()
-        proc = subprocess.Popen(
-            ["ssh", "-N", "-M", "-S", path, "-o", "ControlPersist=no",
-             "-o", "ServerAliveCountMax=3"] + options + [address],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=errors, start_new_session=True)  # outlives crow
-        proc.crow_errors = errors
-        MASTERS[path] = proc
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                MASTERS.pop(path, None)
-                raise TunnelError(tunnel_error(proc) or "ssh 연결 실패")
-            if os.path.exists(path):  # made once the login is done
-                return path
-            time.sleep(0.05)
-        proc.terminate()
-        MASTERS.pop(path, None)
-        raise TunnelError("ssh 연결 시간 초과")
+        if server.fails and server.failed_at >= asked:
+            # Someone else's attempt failed while we waited for it.
+            raise TunnelError(server.error)
+        try:
+            path = _start_master(address, options)
+        except TunnelError as error:
+            server.failed(str(error))
+            raise
+        server.fails = 0
+        return path
+
+
+def _start_master(address, options):
+    base = control_base(address, options)
+    for stale, proc in list(MASTERS.items()):
+        if stale.startswith(base + "-"):
+            proc.terminate()
+            MASTERS.pop(stale, None)
+    path = "%s-%s" % (base, secrets.token_hex(3))
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    errors = tempfile.TemporaryFile()
+    proc = subprocess.Popen(
+        ["ssh", "-N", "-M", "-S", path, "-o", "ControlPersist=no",
+         "-o", "ServerAliveCountMax=3"] + options + [address],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=errors, start_new_session=True)  # outlives crow
+    proc.crow_errors = errors
+    MASTERS[path] = proc
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            MASTERS.pop(path, None)
+            raise TunnelError(tunnel_error(proc) or "ssh 연결 실패")
+        if os.path.exists(path):  # made once the login is done
+            return path
+        time.sleep(0.05)
+    proc.terminate()
+    MASTERS.pop(path, None)
+    raise TunnelError("ssh 연결 시간 초과")
 
 
 def stop_masters():
     """End the masters this crow started (tests; crow itself keeps them
     for the next attach)."""
-    with MASTER_LOCK:
-        for path, proc in list(MASTERS.items()):
-            proc.terminate()
-            MASTERS.pop(path, None)
+    for path, proc in list(MASTERS.items()):
+        proc.terminate()
+        MASTERS.pop(path, None)
 
 
 def master_options(host):
@@ -706,33 +780,58 @@ def tunnel_error(proc):
     return lines[-1][:160] if lines else ""
 
 
-def keep_bridge_tunnels(forwards, skip=None):
+def _running(proc):
+    return proc is not None and proc.poll() is None
+
+
+def keep_bridge_tunnels(forwards, skip=None, stop=None):
     """(Re)open the crow_client tunnel of every reverse session: a sleep,
     a network change or a session nobody is viewing must not leave an
     agent without its tools. A tunnel that dies right after starting
     couldn't bind its server port; a stale one is cleared for the next
-    try."""
-    with FORWARD_LOCK:
-        reg = registry_mod.load_registry()
-        for session in reg.data["sessions"]:
-            if not session["kind"].startswith("reverse") or \
-                    session["name"] == skip:
+    try. Runs on the watcher thread: connecting can take long, so it
+    happens outside FORWARD_LOCK."""
+    wanted = {}
+    for session in registry_mod.load_registry().data["sessions"]:
+        if session["kind"].startswith("reverse") and session["name"] != skip:
+            wanted.update(reverse_bridge_tunnels(session, detail=True))
+    if skip is None:
+        with FORWARD_LOCK:  # dead ones no session needs any more
+            for key in list(forwards):
+                if key[0] == "bridge" and key not in wanted and \
+                        not _running(forwards[key]):
+                    del forwards[key]
+    for key, (args, record, token) in wanted.items():
+        if stop is not None and stop.is_set():
+            return
+        with FORWARD_LOCK:
+            proc = forwards.get(key)
+            if _running(proc):
                 continue
-            for key, (args, record, token) in \
-                    reverse_bridge_tunnels(session, detail=True).items():
-                proc = forwards.get(key)
-                if proc is not None and proc.poll() is None:
-                    continue
-                if proc is not None and time.time() - getattr(
-                        proc, "crow_started", 0) < 5:
-                    clear_stale_remote_port(record, key[2], token)
-                forwards[key] = open_tunnel(args)
+        options, _forward, address = _tunnel_parts(args)
+        if server_for(address, options).resting():
+            continue
+        # path None: the login itself failed, so no port is held there
+        if proc is not None and getattr(proc, "path", "") is not None and \
+                time.time() - getattr(proc, "crow_started", 0) < 5:
+            clear_stale_remote_port(record, key[2], token)
+        tunnel = open_tunnel(args)
+        with FORWARD_LOCK:
+            # The screen thread may have opened the same one meanwhile.
+            if not _running(forwards.get(key)):
+                forwards[key] = tunnel
 
 
-def watch_bridge_tunnels(forwards, stop):
-    while not stop.wait(BRIDGE_WATCH):
+def watch_bridge_tunnels(forwards, stop, wake):
+    """Check the tunnels every BRIDGE_WATCH seconds, or at once when
+    `wake` is set."""
+    while not stop.is_set():
+        wake.wait(BRIDGE_WATCH)
+        wake.clear()
+        if stop.is_set():
+            return
         try:
-            keep_bridge_tunnels(forwards)
+            keep_bridge_tunnels(forwards, stop=stop)
         except Exception:  # never take the attached client down
             pass
 
@@ -740,6 +839,7 @@ def watch_bridge_tunnels(forwards, stop):
 def reverse_tunnel_state(session, forwards):
     """'up' when every bridge tunnel of the session runs, 'down' when one
     was opened and died, None when none was opened yet."""
+    forwards = dict(forwards)  # the watcher thread changes it
     keys = [k for k in forwards if k[0] == "bridge"]
     mine = []
     for window in session["windows"]:
@@ -760,25 +860,21 @@ def ensure_reverse_forwards(reg, session, forwards):
     tools through it) and one -L per remote pane's PTY socket, for every
     pane of every window, so splits, zoom and window switches reuse live
     connections. `forwards` maps a key to its ssh process and is updated
-    in place; tunnels of panes that no longer exist are closed."""
+    in place; tunnels of panes that no longer exist are closed.
+
+    Only this session's tunnels are waited for. Those of the other reverse
+    sessions are the watcher's (keep_bridge_tunnels): a server that can't
+    be reached must not hold up a switch to a session that doesn't use
+    it."""
     live = set(pane["id"] for item in reg.data["sessions"]
                for win in item["windows"]
                for pane in registry_mod.window_panes(win))
     with FORWARD_LOCK:
-        for key in list(forwards):
-            if forwards[key].poll() is not None or \
-                    (key[0] == "pane" and key[1] not in live):
-                forwards.pop(key).terminate()
-    # Agents of the other reverse sessions keep working while their
-    # session isn't on screen: keep (or reopen) their crow_client tunnel
-    # too. Only the bridge: their PTY sockets wait until they're viewed.
-    with FORWARD_LOCK:
-        for other in reg.data["sessions"]:
-            if other is session or not other["kind"].startswith("reverse"):
-                continue
-            for key, args in reverse_bridge_tunnels(other).items():
-                if key not in forwards:
-                    forwards[key] = open_tunnel(args)
+        gone = [forwards.pop(key) for key in list(forwards)
+                if key[0] == "pane" and (key[1] not in live or
+                                         not _running(forwards[key]))]
+    for proc in gone:
+        proc.terminate()
     if not session["kind"].startswith("reverse"):
         return forwards
     forward_dir = os.path.join(registry_mod.home(), "forwards")
@@ -807,14 +903,16 @@ def ensure_reverse_forwards(reg, session, forwards):
                 pane["meta"]["session_root"] = forward_dir
     started = []
     for key, (args, local_sock) in wanted.items():
-        if key in forwards:
-            continue
+        with FORWARD_LOCK:
+            if _running(forwards.get(key)):
+                continue
         if local_sock:
             os.makedirs(forward_dir, mode=0o700, exist_ok=True)
             if os.path.exists(local_sock):
                 os.unlink(local_sock)
+        tunnel = open_tunnel(args)
         with FORWARD_LOCK:
-            forwards[key] = open_tunnel(args)
+            forwards[key] = tunnel
         if local_sock:
             started.append((key, args, local_sock))
     deadline = time.time() + 15
@@ -833,8 +931,9 @@ def ensure_reverse_forwards(reg, session, forwards):
                                      % (" (%s)" % why if why else ""))
                 tries += 1
                 time.sleep(0.5 * tries)
+                tunnel = open_tunnel(args)
                 with FORWARD_LOCK:
-                    forwards[key] = open_tunnel(args)
+                    forwards[key] = tunnel
             time.sleep(0.05)
     return forwards
 
@@ -884,9 +983,9 @@ def run_attach(name):
     remote_drops = 0
     notice = {"text": None}  # last failure, shown in the sidebar
     fallbacks = [0]  # in a row; a fresh local session failing too = give up
-    watch_stop = threading.Event()
+    watch_stop, watch_wake = threading.Event(), threading.Event()
     threading.Thread(target=watch_bridge_tunnels,
-                     args=(forwards, watch_stop), daemon=True).start()
+                     args=(forwards, watch_stop, watch_wake), daemon=True).start()
     first = [True]
 
     def fall_back(broken, why):
@@ -948,6 +1047,7 @@ def run_attach(name):
             try:
                 spawn_window(window)
                 ensure_reverse_forwards(reg, session, forwards)
+                watch_wake.set()  # the other sessions' tunnels, meanwhile
             except SystemExit as error:
                 # This session's server can't be reached right now. Don't
                 # quit crow over it: keep the session for a later retry and
@@ -1033,7 +1133,7 @@ def run_attach(name):
                                     for p in registry_mod.window_panes(w))
                                 tunnel_dead = state == "down" or any(
                                     proc.poll() is not None
-                                    for key, proc in forwards.items()
+                                    for key, proc in dict(forwards).items()
                                     if key[0] == "pane" and key[1] in ids)
                                 state = "down" if tunnel_dead else "up"
                             status = {"up": "연결됨",
@@ -1552,6 +1652,7 @@ def run_attach(name):
             return 0
     finally:
         watch_stop.set()
+        watch_wake.set()
         with FORWARD_LOCK:
             for proc in forwards.values():
                 proc.terminate()
