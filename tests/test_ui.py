@@ -295,6 +295,28 @@ class UiTests(unittest.TestCase):
         self.assertIn(b"detached from other", out)  # crow opened a live one
         self.assertIn("demo", self.cli("ls").stdout)  # kept for a retry
 
+    def test_prefix_space_flips_the_split(self):
+        self.cli("new", "-d", "-s", "demo", "-c", self.ws.name, "--",
+                 "exec /bin/sh")
+        out = self.attach([
+            (b"\x02%", 1.5),                       # side by side
+            (b"printf '__A%s__\\n' \"$(stty size)\"\r", 0.8),
+            (b"\x02 ", 1.0),                        # now one above other
+            (b"printf '__B%s__\\n' \"$(stty size)\"\r", 0.8),
+            (b"\x02d", 1.0)])
+        import re as re_mod
+        before = re_mod.search(rb"__A(\d+) (\d+)__", out)
+        after = re_mod.search(rb"__B(\d+) (\d+)__", out)
+        self.assertIsNotNone(before, out[-400:])
+        self.assertIsNotNone(after, out[-400:])
+        rows_a, cols_a = int(before.group(1)), int(before.group(2))
+        rows_b, cols_b = int(after.group(1)), int(after.group(2))
+        self.assertGreater(cols_b, cols_a)  # wider
+        self.assertLess(rows_b, rows_a)     # and shorter
+        state = json.loads((Path(self.home.name) / "state.json").read_text())
+        layout = state["sessions"][0]["windows"][0]["layout"]
+        self.assertEqual(layout["split"], "h")  # kept for next attach
+
     def test_prefix_x_closes_pane_after_in_ui_confirm(self):
         self.cli("new", "-d", "-s", "demo", "-c", self.ws.name)
         self.cli("split-window", "-t", "demo", "-c", self.ws.name)
@@ -1040,6 +1062,30 @@ class SidebarKeyboardTests(unittest.TestCase):
         self.press(client, b"\x02", b"h")
         client._input(b"\x1b[<0;60;5M", {})
         self.assertFalse(client.sidebar_focus)
+
+
+class FlipSplitTests(unittest.TestCase):
+    def test_flips_only_the_split_the_pane_sits_in(self):
+        from crowcli.client import Client
+        saved = []
+        client = Client(object(), layout_saver=lambda wid, layout:
+                        saved.append(json.dumps(layout)))
+        client._window = {"id": "w", "layout": {
+            "split": "v", "ratio": 0.4, "a": {"leaf": "p1"},
+            "b": {"split": "h", "ratio": 0.5, "a": {"leaf": "p2"},
+                  "b": {"leaf": "p3"}}}}
+        client.active_id = "p3"
+        self.assertIsNone(client._input(b"\x02", {}))
+        self.assertIsNone(client._input(b" ", {}))
+        layout = client._window["layout"]
+        self.assertEqual((layout["split"], layout["b"]["split"]),
+                         ("v", "v"))  # p3's own split only
+        self.assertEqual(layout["ratio"], 0.4)
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(client._flip_split("p1"))  # the outer one
+        self.assertEqual(client._window["layout"]["split"], "h")
+        client._window = {"id": "w", "layout": {"leaf": "p1"}}
+        self.assertFalse(client._flip_split("p1"))  # nothing to flip
 
 
 class ReverseFolderTests(unittest.TestCase):

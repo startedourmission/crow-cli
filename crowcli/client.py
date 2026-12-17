@@ -38,6 +38,7 @@ HELP_KEYS = [
     ("←↑↓→ o", "pane 이동 (방향키는 0.5초 안에 연타 가능)"),
     ("z", "pane 확대 / 복원"),
     ("{  }", "pane 자리 바꾸기 (앞 / 뒤 pane과)"),
+    ("Space", "분할 방향 바꾸기 (좌우 ↔ 위아래)"),
     ("!", "pane을 새 윈도우로 떼어내기"),
     ("x", "pane 닫기"),
     ("m", "pane 메뉴 (우클릭 메뉴와 같음)"),
@@ -1948,6 +1949,38 @@ class Client(object):
                 pass
         return True
 
+    def _flip_split(self, pane_id=None):
+        """C-b Space: the split a pane sits in turns from side by side to
+        one above the other, or back. Same panes, same ratio."""
+        if self._window is None or self._window.get("zoomed"):
+            return False
+        pane_id = pane_id or self.active_id
+
+        def parent(tree):
+            if not tree or "leaf" in tree:
+                return None
+            for side in ("a", "b"):
+                child = tree.get(side) or {}
+                if child.get("leaf") == pane_id:
+                    return tree
+                found = parent(child)
+                if found is not None:
+                    return found
+            return None
+        node = parent(self._window.get("layout"))
+        if node is None:
+            self._flash("분할된 pane이 아니에요")
+            return False
+        node["split"] = "h" if node.get("split") == "v" else "v"
+        self._focus_dirty = True  # the loop re-lays out and resizes PTYs
+        if self.layout_saver:
+            try:
+                self.layout_saver(self._window["id"],
+                                  self._window.get("layout"))
+            except Exception:
+                pass
+        return True
+
     def _swap_step(self, step):
         """C-b { / }: swap the active pane with the previous / next one."""
         if self._window is None or self._window.get("zoomed"):
@@ -3338,6 +3371,8 @@ class Client(object):
         if not zoomed and len(self.runtimes) > 1:
             items.append({"label": "자리 바꾸기…",
                           "do": lambda: self._start_swap(pane_id)})
+            items.append({"label": "분할 방향 바꾸기 (좌우 ↔ 위아래)",
+                          "do": lambda: self._flip_split(pane_id) and None})
         if self._move_targets(pane_id):
             items.append({"label": "다른 윈도우로 옮기기…",
                           "do": lambda: self._move_menu(pane_id)})
@@ -4062,6 +4097,9 @@ class Client(object):
             return None
         if key == "z":
             return AttachResult("zoom", self.active_id)
+        if key == " ":
+            self._flip_split()
+            return None
         if key in ("{", "}"):
             self._swap_step(-1 if key == "{" else 1)
             return None
