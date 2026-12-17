@@ -337,5 +337,63 @@ class HostMenuTests(unittest.TestCase):
         self.assertEqual(client.reverse_stage, "keys")
 
 
+class InputUnitTests(unittest.TestCase):
+    """Alt+] and Alt+[ begin like a terminal reply. Waiting for the end of
+    one that never comes held back every later key and click."""
+
+    def setUp(self):
+        from crowcli.client import Client
+
+        class Recorder(Client):
+            def __init__(self):
+                self._stdin_buf, self._stdin_since = b"", 0.0
+                self.got = []
+
+            def _unit(self, unit, rects):
+                self.got.append(unit)
+        self.client = Recorder()
+
+    def type(self, *chunks):
+        self.client.got = []
+        for chunk in chunks:
+            self.client._input(chunk, {})
+        return self.client.got
+
+    def test_keys_after_alt_bracket_are_not_held_back(self):
+        for key in (b"\x1b]", b"\x1b["):
+            for after in (b"\r", b"\x03", b"\x02", b"\x1b[<0;10;10M"):
+                self.assertEqual(self.type(key, after), [key, after])
+        self.assertEqual(self.type(b"\x1b]", b"hi"), [b"\x1b]", b"h", b"i"])
+        # looked like a reply until something a reply can't hold
+        self.assertEqual(self.type(b"\x1b]1", b"\r"),
+                         [b"\x1b]", b"1", b"\r"])
+
+    def test_an_unfinished_start_becomes_a_key_in_time(self):
+        for key in (b"\x1b", b"\x1b]", b"\x1b[", b"\x1bO"):
+            self.assertEqual(self.type(key), [])
+            self.assertFalse(self.client._input_overdue())
+            self.client._stdin_since -= 0.06
+            self.assertTrue(self.client._input_overdue())
+            self.client._input(b"", {}, flush_esc=True)
+            self.assertEqual(self.client.got, [key])
+            self.assertFalse(self.client._input_overdue())
+
+    def test_more_input_does_not_extend_the_wait(self):
+        self.type(b"\x1b]1")
+        self.client._stdin_since -= 0.6
+        self.type(b"2")
+        self.assertTrue(self.client._input_overdue())
+        self.client._input(b"", {}, flush_esc=True)
+        self.assertEqual(self.client.got, [b"\x1b]", b"1", b"2"])
+
+    def test_split_sequences_still_arrive_whole(self):
+        for whole in (b"\x1b[<35;120;40M", b"\x1b[1;5A", b"\x1bOP",
+                      b"\x1b]11;rgb:0/0/0\x07", b"\x1b]11;rgb:0/0/0\x1b\\",
+                      "한".encode()):
+            for cut in range(1, len(whole)):
+                self.assertEqual(self.type(whole[:cut], whole[cut:]),
+                                 [whole])
+
+
 if __name__ == "__main__":
     unittest.main()

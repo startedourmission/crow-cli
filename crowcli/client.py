@@ -1558,9 +1558,8 @@ class Client(object):
                 # itself from ever being overwritten).
                 self._probe_dirty = False
                 self._render(out, rects)
-            elif self._stdin_buf == b"\x1b" and \
-                    time.time() - self._stdin_since > 0.05:
-                # A lone ESC key press, not the start of a sequence.
+            elif self._input_overdue():
+                # A key press (Esc, Alt+]), not the start of a sequence.
                 result = self._input(b"", rects, flush_esc=True)
                 if result is not None:
                     return result
@@ -1571,28 +1570,45 @@ class Client(object):
     # -- input ---------------------------------------------------------------------
     def _input(self, data, rects, flush_esc=False):
         self._focus_dirty = False
+        waiting = bool(self._stdin_buf)
         self._stdin_buf += data
-        if flush_esc:
-            units, self._stdin_buf = [b"\x1b"], b""
-        else:
-            units = []
-            while self._stdin_buf:
-                unit = self._parse_unit(self._stdin_buf)
-                if unit is None:
-                    break
-                units.append(unit)
-                self._stdin_buf = self._stdin_buf[len(unit):]
-            if self._stdin_buf:
-                self._stdin_since = time.time()
+        units = []
+        if flush_esc and self._stdin_buf:
+            # The rest never came, so it was a key: Esc, Alt+], Alt+[ ...
+            size = 2 if self._stdin_buf[:1] == b"\x1b" else 1
+            units.append(self._stdin_buf[:size])
+            self._stdin_buf = self._stdin_buf[size:]
+        while self._stdin_buf:
+            unit = self._parse_unit(self._stdin_buf)
+            if unit is None:
+                break
+            units.append(unit)
+            self._stdin_buf = self._stdin_buf[len(unit):]
+        # Timed from its first byte: more input must not extend the wait.
+        if self._stdin_buf and (units or not waiting):
+            self._stdin_since = time.time()
         for unit in units:
             result = self._unit(unit, rects)
             if result is not None:
                 return result
         return None
 
+    def _input_overdue(self):
+        """The start of a sequence has waited too long for its rest. One
+        or two bytes are most likely a key (Esc, Alt+]); a longer piece is
+        a sequence split on a slow link and gets more time."""
+        if not self._stdin_buf:
+            return False
+        limit = 0.05 if self._stdin_buf[:1] == b"\x1b" and \
+            len(self._stdin_buf) <= 2 else 0.5
+        return time.time() - self._stdin_since > limit
+
     @staticmethod
     def _parse_unit(buf):
-        """One key unit: a byte, or a whole escape sequence."""
+        """One key unit: a byte, or a whole escape sequence. None: the rest
+        is still to come. Alt+[ and Alt+] send the same two bytes a
+        sequence starts with, so what can't continue one ends the wait:
+        otherwise every later key would be held back."""
         if not buf:
             return None
         if buf[0:1] != b"\x1b":
@@ -1608,12 +1624,22 @@ class Client(object):
             for i in range(2, len(buf)):
                 if 0x40 <= buf[i] <= 0x7E:
                     return buf[:i + 1]
+                if not 0x20 <= buf[i] <= 0x3F:
+                    return buf[:2]
             return None
         if buf[1:2] == b"O":
             return buf[:3] if len(buf) >= 3 else None
         if buf[1:2] == b"]":
-            end = buf.find(b"\x07", 2)
-            return buf[:end + 1] if end >= 0 else None
+            if len(buf) > 2 and not 0x30 <= buf[2] <= 0x39:
+                return buf[:2]  # a reply starts with its number
+            for i in range(3, len(buf)):
+                if buf[i] == 0x07:
+                    return buf[:i + 1]
+                if buf[i] == 0x1b and buf[i + 1:i + 2] in (b"", b"\\"):
+                    return buf[:i + 2] if len(buf) > i + 1 else None
+                if buf[i] < 0x20:
+                    return buf[:2]
+            return None
         return buf[:2]
 
     def _restore_ime(self):
