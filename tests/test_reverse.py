@@ -1231,12 +1231,6 @@ class ReverseCapabilityTests(unittest.TestCase):
         argv = json.loads(Path(resumed["launch"], "launch.json")
                           .read_text())["argv"]
         self.assertEqual(argv[-2:], ["--conversation", "abc-1"])
-        # one sign-in lasts: a token file, not the Keychain ssh can't open
-        self.assertIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 exec ",
-                      prepared["command"])
-        claude = reverse.prepare(dict(request, provider="claude"))
-        self.assertNotIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
-                         claude["command"])
 
     def test_agy_guard(self):
         import io

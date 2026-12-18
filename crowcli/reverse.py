@@ -629,13 +629,7 @@ def prepare(request):
     # login would.
     path_prefix = "PATH=%s:$PATH " % shlex.quote(os.pathsep.join(
         [os.path.dirname(executable)] + EXTRA_PATH_DIRS))
-    env_prefix = ""
-    if provider == "agy":
-        # Over ssh the server's login Keychain is locked, so agy can't
-        # read a Keychain sign-in and asks for a new one (QR) each time;
-        # a token file keeps one sign-in across launches.
-        env_prefix = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 "
-    command = path_prefix + env_prefix + "exec " + \
+    command = path_prefix + "exec " + \
         " ".join(shlex.quote(a) for a in argv)
     return {"directory": directory, "launch": launch, "command": command,
             "agent_id": agent_id}
